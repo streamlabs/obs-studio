@@ -66,6 +66,7 @@ if(OS_WINDOWS)
     )
   endif()
 else()
+  target_sources(libobs_unit_tests PRIVATE test-file-opening-posix.cpp)
   add_dependencies(libobs_unit_tests OBS::libobs-opengl)
   target_compile_definitions(
     libobs_unit_tests
