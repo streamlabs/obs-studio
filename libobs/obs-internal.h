@@ -419,6 +419,8 @@ extern struct obs_core_video_mix *obs_create_video_mix_internal(const struct obs
 								enum obs_core_video_mix_kind kind);
 extern void obs_free_video_mix(struct obs_core_video_mix *video);
 extern void obs_encoder_release_video_mix_references(struct obs_core_video_mix *mix);
+extern bool obs_encoder_mix_is_derived_from(const struct obs_core_video_mix *mix,
+					    const struct obs_core_video_mix *source);
 /* Returns a published mix for video. The caller must hold mixes_mutex. */
 extern struct obs_core_video_mix *get_mix_for_video_locked(video_t *video);
 extern bool obs_video_info_add_sceneitem_ref(struct obs_video_info *ovi);

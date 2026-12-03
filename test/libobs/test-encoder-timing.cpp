@@ -1,7 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <obs-encoder-timing.h>
-#include <obs.h>
+#include <obs.hpp>
 
 #include <initializer_list>
 #include <array>
@@ -179,17 +179,8 @@ TEST_CASE("Encoder timing rejects invalid initialization before calling the plug
 	CHECK_FALSE(obs_encoder_active(encoder.get()));
 }
 
-TEST_CASE("Encoder timing stops an overflowing group and permits restart", "[core][encoder][timing][graphics]")
+obs_video_info startTestVideo()
 {
-	bool gpu = false;
-	SECTION("CPU frames") {}
-	SECTION("GPU textures")
-	{
-		gpu = true;
-	}
-	ObsShutdownGuard shutdown;
-	REQUIRE(obs_startup("en-US", nullptr, nullptr));
-	ObsDataPathGuard dataPath;
 	obs_video_info video{};
 	video.graphics_module = OBS_TEST_AUDIO_GRAPHICS_MODULE;
 	video.fps_num = 60000;
@@ -202,18 +193,17 @@ TEST_CASE("Encoder timing stops an overflowing group and permits restart", "[cor
 	video.scale_type = OBS_SCALE_BILINEAR;
 	video.gpu_conversion = true;
 	REQUIRE(obs_reset_video(&video) == OBS_VIDEO_SUCCESS);
-	if (gpu) {
-		obs_enter_graphics();
-		bool available = gs_nv12_available();
-		obs_leave_graphics();
-		if (!available) {
-			SKIP("NV12 texture encoding is unavailable on this graphics device");
-		}
-	}
+	return video;
+}
 
+constexpr char testEncoderId[] = "encoder_timing_group_test";
+constexpr char testOutputId[] = "encoder_timing_group_output";
+
+void registerTestVideoOutput(bool gpu)
+{
 	encodedFrames = 0;
 	obs_encoder_info encoderInfo{};
-	encoderInfo.id = "encoder_timing_group_test";
+	encoderInfo.id = testEncoderId;
 	encoderInfo.type = OBS_ENCODER_VIDEO;
 	encoderInfo.codec = "rawvideo";
 	encoderInfo.caps = gpu ? OBS_ENCODER_CAP_PASS_TEXTURE : 0;
@@ -239,7 +229,7 @@ TEST_CASE("Encoder timing stops an overflowing group and permits restart", "[cor
 	};
 	obs_register_encoder(&encoderInfo);
 	obs_output_info outputInfo{};
-	outputInfo.id = "encoder_timing_group_output";
+	outputInfo.id = testOutputId;
 	outputInfo.flags = OBS_OUTPUT_VIDEO | OBS_OUTPUT_ENCODED | OBS_OUTPUT_MULTI_TRACK_VIDEO;
 	outputInfo.get_name = [](void *) {
 		return "Encoder timing group output";
@@ -262,17 +252,39 @@ TEST_CASE("Encoder timing stops an overflowing group and permits restart", "[cor
 		}
 	};
 	obs_register_output(&outputInfo);
+}
 
+TEST_CASE("Encoder timing stops an overflowing group and permits restart", "[core][encoder][timing][graphics]")
+{
+	bool gpu = false;
+	SECTION("CPU frames") {}
+	SECTION("GPU textures")
+	{
+		gpu = true;
+	}
+	ObsShutdownGuard shutdown;
+	REQUIRE(obs_startup("en-US", nullptr, nullptr));
+	ObsDataPathGuard dataPath;
+	startTestVideo();
+	if (gpu) {
+		obs_enter_graphics();
+		bool available = gs_nv12_available();
+		obs_leave_graphics();
+		if (!available) {
+			SKIP("NV12 texture encoding is unavailable on this graphics device");
+		}
+	}
+	registerTestVideoOutput(gpu);
 	std::unique_ptr<obs_encoder_group_t, decltype(&obs_encoder_group_destroy)> group(obs_encoder_group_create(),
 											 obs_encoder_group_destroy);
 	REQUIRE(group);
 	std::vector<std::unique_ptr<obs_encoder_t, decltype(&obs_encoder_release)>> encoders;
 	std::unique_ptr<obs_output_t, decltype(&obs_output_release)> output(
-		obs_output_create(outputInfo.id, "timing group output", nullptr, nullptr), obs_output_release);
+		obs_output_create(testOutputId, "timing group output", nullptr, nullptr), obs_output_release);
 	REQUIRE(output);
 	const std::array<uint32_t, 4> divisors{1, 1000003, 1000033, 1000037};
 	for (size_t i = 0; i < divisors.size(); ++i) {
-		encoders.emplace_back(obs_video_encoder_create(encoderInfo.id, std::to_string(i).c_str(), nullptr,
+		encoders.emplace_back(obs_video_encoder_create(testEncoderId, std::to_string(i).c_str(), nullptr,
 							       nullptr),
 				      obs_encoder_release);
 		auto *encoder = encoders.back().get();
@@ -298,6 +310,75 @@ TEST_CASE("Encoder timing stops an overflowing group and permits restart", "[cor
 	for (auto &encoder : encoders) {
 		CHECK_FALSE(obs_encoder_active(encoder.get()));
 	}
+}
+
+TEST_CASE("A secondary canvas rejects a reset while its GPU-rescaled encoder is active",
+	  "[core][canvas][encoder][graphics]")
+{
+	bool preferTextures = false;
+	SECTION("Encoder requests raw frames") {}
+	SECTION("Encoder requests textures when supported")
+	{
+		preferTextures = true;
+	}
+	ObsShutdownGuard shutdown;
+	REQUIRE(obs_startup("en-US", nullptr, nullptr));
+	ObsDataPathGuard dataPath;
+	auto video = startTestVideo();
+	registerTestVideoOutput(preferTextures);
+	OBSCanvasAutoRelease canvas = obs_canvas_create("encoded canvas", &video, 0);
+	OBSCanvasAutoRelease other = obs_canvas_create("idle canvas", &video, 0);
+	REQUIRE(canvas);
+	REQUIRE(other);
+	auto *primary = obs_canvas_get_video(canvas);
+	REQUIRE(primary);
+	OBSEncoderAutoRelease encoder = obs_video_encoder_create(testEncoderId, "rescaled encoder", nullptr, nullptr);
+	OBSOutputAutoRelease output = obs_output_create(testOutputId, "rescaled output", nullptr, nullptr);
+	REQUIRE(encoder);
+	REQUIRE(output);
+	obs_encoder_set_video(encoder, primary);
+	obs_encoder_set_gpu_scale_type(encoder, OBS_SCALE_BILINEAR);
+	obs_encoder_set_scaled_size(encoder, 16, 16);
+	obs_output_set_video_encoder(output, encoder);
+	REQUIRE(obs_output_start(output));
+	REQUIRE(waitFor([] { return encodedFrames > 0; }));
+	REQUIRE(obs_encoder_video(encoder) != primary);
+	CHECK_FALSE(video_output_active(primary));
+
+	auto resized = video;
+	resized.base_width = resized.output_width = 64;
+	CHECK_FALSE(obs_canvas_video_active(other));
+	REQUIRE(obs_canvas_reset_video(other, &resized));
+	CHECK(obs_canvas_video_active(canvas));
+	REQUIRE_FALSE(obs_canvas_reset_video(canvas, &resized));
+	CHECK(obs_canvas_get_video(canvas) == primary);
+	CHECK(obs_output_active(output));
+	const auto before = encodedFrames.load();
+	REQUIRE(waitFor([&] { return encodedFrames > before; }));
+
+	obs_output_stop(output);
+	REQUIRE(waitFor([&] { return !obs_output_active(output) && !obs_encoder_active(encoder); }));
+	CHECK_FALSE(obs_canvas_video_active(canvas));
+	REQUIRE(obs_canvas_reset_video(canvas, &resized));
+	obs_video_info actual{};
+	REQUIRE(obs_canvas_get_video_info(canvas, &actual));
+	CHECK(actual.output_width == resized.output_width);
+
+	OBSCanvasAutoRelease mainCanvas = obs_get_main_canvas();
+	auto *registeredMix = obs_video_mix_get(obs_get_video_info_by_index2(0), OBS_MAIN_VIDEO_RENDERING);
+	REQUIRE(mainCanvas);
+	REQUIRE(registeredMix);
+	auto *registeredVideo = obs_video_mix_get_video(registeredMix);
+	REQUIRE(registeredVideo != obs_canvas_get_video(mainCanvas));
+	obs_encoder_set_video_mix(encoder, registeredMix);
+	REQUIRE(obs_encoder_video(encoder) == registeredVideo);
+	const auto beforeRestart = encodedFrames.load();
+	REQUIRE(obs_output_start(output));
+	REQUIRE(waitFor([&] { return encodedFrames > beforeRestart; }));
+	REQUIRE(obs_encoder_video(encoder) != registeredVideo);
+	CHECK_FALSE(obs_canvas_video_active(mainCanvas));
+	obs_output_stop(output);
+	REQUIRE(waitFor([&] { return !obs_output_active(output) && !obs_encoder_active(encoder); }));
 }
 
 TEST_CASE("Encoder timing fails without modifying unrepresentable timestamps", "[core][encoder][timing]")

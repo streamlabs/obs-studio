@@ -617,26 +617,30 @@ void obs_canvas_render(obs_canvas_t *canvas)
 	obs_view_render(&canvas->view);
 }
 
-bool obs_canvas_video_active(obs_canvas_t *canvas)
+static bool canvas_mix_active_locked(struct obs_core_video_mix *primary)
 {
-	bool result = false;
+	/* Teardown removes the mix from this list before clearing the canvas pointer. */
+	if (da_find(obs->video.mixes, &primary, 0) == DARRAY_INVALID)
+		return false;
 
-	if (!canvas || !canvas->mix)
-		return result;
-
-	pthread_mutex_lock(&obs->video.mixes_mutex);
 	for (size_t i = 0, num = obs->video.mixes.num; i < num; i++) {
 		struct obs_core_video_mix *video = obs->video.mixes.array[i];
-		if (video != canvas->mix)
+		if (video != primary && !obs_encoder_mix_is_derived_from(video, primary))
 			continue;
 
-		if (os_atomic_load_long(&video->raw_active) > 0 ||
-		    os_atomic_load_long(&video->gpu_encoder_active) > 0) {
-			result = true;
-			break;
-		}
+		if (os_atomic_load_long(&video->raw_active) > 0 || os_atomic_load_long(&video->gpu_encoder_active) > 0)
+			return true;
 	}
-	pthread_mutex_unlock(&obs->video.mixes_mutex);
+	return false;
+}
 
+bool obs_canvas_video_active(obs_canvas_t *canvas)
+{
+	if (!canvas || !canvas->mix)
+		return false;
+
+	pthread_mutex_lock(&obs->video.mixes_mutex);
+	bool result = canvas_mix_active_locked(canvas->mix);
+	pthread_mutex_unlock(&obs->video.mixes_mutex);
 	return result;
 }

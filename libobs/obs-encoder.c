@@ -257,10 +257,25 @@ struct gpu_rescale_mix_key {
 	enum obs_video_rendering_mode rendering_mode;
 };
 
+static struct gpu_rescale_mix_key get_gpu_rescale_mix_key(const struct obs_core_video_mix *source)
+{
+	return (struct gpu_rescale_mix_key){
+		.view = source->view,
+		.canvas_ovi = source->canvas_ovi,
+		.rendering_mode = source->rendering_mode,
+	};
+}
+
 static bool video_mix_matches_key(const struct obs_core_video_mix *mix, const struct gpu_rescale_mix_key *key)
 {
 	return mix->view == key->view && mix->canvas_ovi == key->canvas_ovi &&
 	       mix->rendering_mode == key->rendering_mode;
+}
+
+bool obs_encoder_mix_is_derived_from(const struct obs_core_video_mix *mix, const struct obs_core_video_mix *source)
+{
+	const struct gpu_rescale_mix_key key = get_gpu_rescale_mix_key(source);
+	return mix->kind == OBS_CORE_VIDEO_MIX_KIND_ENCODER_ONLY && video_mix_matches_key(mix, &key);
 }
 
 static bool video_mix_matches_gpu_rescale(const struct obs_core_video_mix *mix, const struct gpu_rescale_mix_key *key,
@@ -314,11 +329,7 @@ static void maybe_set_up_gpu_rescale(struct obs_encoder *encoder)
 	}
 	info = video_output_get_info(current_mix->video);
 
-	const struct gpu_rescale_mix_key key = {
-		.view = current_mix->view,
-		.canvas_ovi = current_mix->canvas_ovi,
-		.rendering_mode = current_mix->rendering_mode,
-	};
+	const struct gpu_rescale_mix_key key = get_gpu_rescale_mix_key(current_mix);
 
 	const struct obs_video_info source_info = current_mix->ovi;
 	struct obs_video_info desired = source_info;
