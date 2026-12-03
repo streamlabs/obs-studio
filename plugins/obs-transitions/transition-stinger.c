@@ -36,7 +36,6 @@ struct stinger_info {
 	float transition_b_mul;
 	bool transitioning;
 	bool transition_point_is_frame;
-	bool monitoring;
 	enum fade_style fade_style;
 	enum fit_style fit_style;
 
@@ -147,8 +146,17 @@ static void stinger_update(void *data, obs_data_t *settings)
 		obs_source_set_muted(s->matte_source, true);
 	}
 
-	s->monitoring = obs_data_get_bool(settings, "enable_monitoring");
-	obs_source_set_monitoring_enabled(s->media_source, s->monitoring);
+	if (obs_data_has_user_value(settings, "enable_monitoring")) {
+		// Early OBS 33 builds saved a checkbox. Keep an explicit three-way mode if both keys are present.
+		if (!obs_data_has_user_value(settings, "audio_monitoring")) {
+			bool enabled = obs_data_get_bool(settings, "enable_monitoring");
+			obs_data_set_int(settings, "audio_monitoring",
+					 enabled ? OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT : OBS_MONITORING_TYPE_NONE);
+		}
+		obs_data_unset_user_value(settings, "enable_monitoring");
+	}
+	enum obs_monitoring_type mode = (enum obs_monitoring_type)obs_data_get_int(settings, "audio_monitoring");
+	obs_source_set_monitoring_type(s->media_source, mode);
 
 	s->fade_style = (enum fade_style)obs_data_get_int(settings, "audio_fade_style");
 
@@ -237,6 +245,7 @@ static void stinger_destroy(void *data)
 
 static void stinger_defaults(obs_data_t *settings)
 {
+	obs_data_set_default_int(settings, "audio_monitoring", OBS_MONITORING_TYPE_NONE);
 	obs_data_set_default_bool(settings, "hw_decode", true);
 	obs_data_set_default_int(settings, "volume", 100);
 }
@@ -870,7 +879,14 @@ static obs_properties_t *stinger_properties(void *data)
 	dstr_free(&filter);
 
 	// audio output settings
-	obs_properties_add_bool(ppts, "enable_monitoring", obs_module_text("AudioMonitoring"));
+	obs_property_t *monitor_list = obs_properties_add_list(ppts, "audio_monitoring",
+							       obs_module_text("AudioMonitoring"), OBS_COMBO_TYPE_LIST,
+							       OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(monitor_list, obs_module_text("AudioMonitoring.None"), OBS_MONITORING_TYPE_NONE);
+	obs_property_list_add_int(monitor_list, obs_module_text("AudioMonitoring.MonitorOnly"),
+				  OBS_MONITORING_TYPE_MONITOR_ONLY);
+	obs_property_list_add_int(monitor_list, obs_module_text("AudioMonitoring.Both"),
+				  OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
 
 	// audio fade settings
 	obs_property_t *audio_fade_style = obs_properties_add_list(
