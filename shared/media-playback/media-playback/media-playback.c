@@ -29,7 +29,7 @@ struct media_playback {
 media_playback_t *media_playback_create(const struct mp_media_info *info)
 {
 	media_playback_t *mp = bzalloc(sizeof(*mp));
-	mp->is_cached = info->is_local_file && info->full_decode;
+	mp->is_cached = (info->is_local_file || info->seekable) && info->full_decode;
 
 	if ((mp->is_cached && !mp_cache_init(&mp->cache, info)) ||
 	    (!mp->is_cached && !mp_media_init(&mp->media, info))) {
