@@ -708,11 +708,9 @@ bool obs_load_core_modules_from_paths(const char *binary_path, const char *data_
 		dstr_replace(&data, "%module%", obs_core_modules[i]);
 		struct obs_runtime_module_info info = {.path_info = {.binary = binary.array, .data = data.array},
 						       .type = OBS_MODULE_TYPE_CORE};
-		bool found = find_core_module(&info, load_all_callback, &failure);
+		find_core_module(&info, load_all_callback, &failure);
 		dstr_free(&binary);
 		dstr_free(&data);
-		if (!found)
-			break;
 	}
 	obs->core_modules_loaded = failure.failures.num == 0;
 	take_module_failures(&failure, error);

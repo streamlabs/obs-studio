@@ -57,7 +57,6 @@ void load_core_modules(obs_find_module_callback2_t callback, void *data)
 
 		if (!found) {
 			blog(LOG_ERROR, "Failed to load core module %s", name);
-			break;
 		}
 	}
 

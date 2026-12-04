@@ -62,10 +62,12 @@ TEST_CASE("Host core module paths preserve missing-module diagnostics and retrya
 	for (int attempt = 0; attempt < 2; ++attempt) {
 		ModuleFailures failures;
 		CHECK_FALSE(obs_load_core_modules_from_paths(binary.c_str(), data.c_str(), &failures.info));
-		REQUIRE(failures.info.count == 1);
+		REQUIRE(failures.info.count > 1);
 		REQUIRE(failures.info.failures);
-		CHECK(std::string(failures.info.failures[0].code) == "MODULE_MISSING");
-		CHECK_FALSE(std::string(failures.info.failures[0].module).empty());
+		for (size_t i = 0; i < failures.info.count; ++i) {
+			CHECK(std::string(failures.info.failures[i].code) == "MODULE_MISSING");
+			CHECK_FALSE(std::string(failures.info.failures[i].module).empty());
+		}
 		CHECK(std::filesystem::current_path() == working_directory);
 	}
 	CHECK(bnum_allocs() == allocations);
@@ -92,17 +94,29 @@ TEST_CASE("Missing core modules fail with diagnostics and remain retryable", "[c
 			std::filesystem::remove_all(root, error);
 		}
 	} directory;
+#ifdef OBS_TEST_TRANSITIONS_MODULE
+	const auto plugin = directory.root / "core" / "obs-transitions" / "obs-transitions.dll";
+	std::filesystem::create_directories(plugin.parent_path());
+	std::filesystem::copy_file(OBS_TEST_TRANSITIONS_MODULE, plugin);
+#endif
 	ObsShutdownGuard shutdown;
 	REQUIRE(obs_startup("en-US", nullptr, nullptr));
-	const auto allocations = bnum_allocs();
+	long allocations = 0;
 	for (int attempt = 0; attempt < 2; ++attempt) {
 		ModuleFailures failures;
 		CHECK_FALSE(obs_load_core_modules2(&failures.info));
-		REQUIRE(failures.info.count == 1);
+		REQUIRE(failures.info.count > 1);
 		REQUIRE(failures.info.failures);
 		CHECK(std::string(failures.info.failures[0].code) == "MODULE_MISSING");
 		CHECK_FALSE(std::string(failures.info.failures[0].module).empty());
+#ifdef OBS_TEST_TRANSITIONS_MODULE
+		REQUIRE(obs_get_module("obs-transitions"));
+#endif
+		if (attempt == 0) {
+			allocations = bnum_allocs();
+		} else {
+			CHECK(bnum_allocs() == allocations);
+		}
 	}
-	CHECK(bnum_allocs() == allocations);
 }
 #endif
