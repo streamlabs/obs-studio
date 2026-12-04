@@ -1,6 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
-#include <obs.h>
+#include <obs.hpp>
 #include <obs-audio-routing.h>
 #include <util/darray.h>
 #include <util/platform.h>
@@ -129,10 +129,10 @@ float fade_in(void *, float t)
 	return t;
 }
 
-void register_test_types()
+obs_source_info pcm_input_type(const char *id)
 {
 	obs_source_info input{};
-	input.id = kInputId;
+	input.id = id;
 	input.type = OBS_SOURCE_TYPE_INPUT;
 	input.output_flags = OBS_SOURCE_AUDIO;
 	input.get_name = [](void *) {
@@ -143,6 +143,12 @@ void register_test_types()
 	};
 	input.destroy = [](void *) {
 	};
+	return input;
+}
+
+void register_test_types()
+{
+	auto input = pcm_input_type(kInputId);
 	obs_register_source(&input);
 
 	obs_source_info delayed = input;
@@ -419,12 +425,17 @@ struct AudioRoutingFixture {
 	}
 
 #ifdef OBS_TEST_TRANSITIONS_MODULE
-	void create_fade_to_color()
+	void load_transitions()
 	{
 		obs_module_t *module = nullptr;
 		REQUIRE(obs_open_module(&module, OBS_TEST_TRANSITIONS_MODULE, OBS_TEST_TRANSITIONS_DATA_PATH) ==
 			MODULE_SUCCESS);
 		REQUIRE(obs_init_module(module));
+	}
+
+	void create_fade_to_color()
+	{
+		load_transitions();
 		transition.reset(obs_source_create_private("fade_to_color_transition", "PCM Fade to Color", nullptr));
 		REQUIRE(transition);
 	}
@@ -793,6 +804,60 @@ TEST_CASE("Audio routing retains unity gain for shared leaves during a scene tra
 }
 
 #ifdef OBS_TEST_TRANSITIONS_MODULE
+TEST_CASE("Stinger restores the private media source's monitoring mode", "[audio][routing][stinger][graphics]")
+{
+	AudioRoutingFixture fixture;
+	fixture.load_transitions();
+	auto media = pcm_input_type("ffmpeg_source");
+	obs_register_source(&media);
+
+	OBSProperties properties = obs_get_source_properties("obs_stinger_transition");
+	auto *list = obs_properties_get(properties, "audio_monitoring");
+	REQUIRE(list);
+	REQUIRE(obs_property_list_item_count(list) == 3);
+	CHECK(obs_property_list_item_int(list, 0) == OBS_MONITORING_TYPE_NONE);
+	CHECK(obs_property_list_item_int(list, 1) == OBS_MONITORING_TYPE_MONITOR_ONLY);
+	CHECK(obs_property_list_item_int(list, 2) == OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
+
+	const struct {
+		const char *json;
+		obs_monitoring_type expected;
+	} cases[] = {
+		{"{}", OBS_MONITORING_TYPE_NONE},
+		{R"({"audio_monitoring":0})", OBS_MONITORING_TYPE_NONE},
+		{R"({"audio_monitoring":1})", OBS_MONITORING_TYPE_MONITOR_ONLY},
+		{R"({"audio_monitoring":2})", OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT},
+		{R"({"enable_monitoring":false})", OBS_MONITORING_TYPE_NONE},
+		{R"({"enable_monitoring":true})", OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT},
+		{R"({"audio_monitoring":1,"enable_monitoring":true})", OBS_MONITORING_TYPE_MONITOR_ONLY},
+	};
+	for (const auto &[json, expected] : cases) {
+		CAPTURE(json);
+		OBSDataAutoRelease settings = obs_data_create_from_json(json);
+		Source stinger(obs_source_create_private("obs_stinger_transition", "test stinger", settings),
+			       obs_source_release);
+		REQUIRE(stinger);
+		obs_queue_task(
+			OBS_TASK_GRAPHICS, [](void *s) { obs_source_video_tick(static_cast<obs_source_t *>(s), 0); },
+			stinger.get(), true);
+		int mode = -1;
+		obs_source_enum_full_tree(
+			stinger.get(),
+			[](obs_source_t *, obs_source_t *child, void *data) {
+				if (strcmp(obs_source_get_id(child), "ffmpeg_source") == 0) {
+					*static_cast<int *>(data) = obs_source_get_monitoring_type(child);
+				}
+			},
+			&mode);
+		CHECK(mode == expected);
+		OBSDataAutoRelease saved = obs_save_source(stinger.get());
+		OBSDataAutoRelease saved_settings = obs_data_get_obj(saved, "settings");
+		REQUIRE(saved_settings);
+		CHECK(obs_data_get_int(saved_settings, "audio_monitoring") == expected);
+		CHECK_FALSE(obs_data_has_user_value(saved_settings, "enable_monitoring"));
+	}
+}
+
 TEST_CASE("Audio routing preserves shared source unity through Fade to Color", "[core][audio][routing][graphics]")
 {
 	bool multiple_rendering = false;
