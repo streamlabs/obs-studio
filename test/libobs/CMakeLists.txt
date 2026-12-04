@@ -83,7 +83,8 @@ if(TARGET obs-outputs)
   set_source_files_properties(rtmp-test-state.c PROPERTIES COMPILE_DEFINITIONS "USE_MBEDTLS;CRYPTO")
   target_include_directories(
     libobs_unit_tests
-    SYSTEM PRIVATE "$<TARGET_PROPERTY:MbedTLS::mbedtls,INTERFACE_INCLUDE_DIRECTORIES>"
+    SYSTEM
+    PRIVATE "$<TARGET_PROPERTY:MbedTLS::mbedtls,INTERFACE_INCLUDE_DIRECTORIES>"
   )
   target_compile_definitions(
     libobs_unit_tests
