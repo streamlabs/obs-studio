@@ -77,6 +77,21 @@ if(TARGET obs-transitions)
       OBS_TEST_TRANSITIONS_DATA_PATH="${CMAKE_SOURCE_DIR}/plugins/obs-transitions/data/"
   )
 endif()
+if(TARGET obs-outputs)
+  add_dependencies(libobs_unit_tests obs-outputs)
+  target_sources(libobs_unit_tests PRIVATE test-rtmp-restart.cpp rtmp-test-state.c)
+  set_source_files_properties(rtmp-test-state.c PROPERTIES COMPILE_DEFINITIONS "USE_MBEDTLS;CRYPTO")
+  target_include_directories(
+    libobs_unit_tests
+    SYSTEM PRIVATE "$<TARGET_PROPERTY:MbedTLS::mbedtls,INTERFACE_INCLUDE_DIRECTORIES>"
+  )
+  target_compile_definitions(
+    libobs_unit_tests
+    PRIVATE
+      OBS_TEST_RTMP_MODULE="$<TARGET_FILE:obs-outputs>"
+      OBS_TEST_RTMP_DATA_PATH="${CMAKE_SOURCE_DIR}/plugins/obs-outputs/data/"
+  )
+endif()
 if(OS_WINDOWS)
   target_sources(libobs_unit_tests PRIVATE test-file-opening-windows.cpp)
   add_dependencies(libobs_unit_tests OBS::libobs-d3d11)

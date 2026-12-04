@@ -1397,8 +1397,10 @@ static bool init_connect(struct rtmp_stream *stream)
 	bool dbr_capable = true;
 	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++) {
 		obs_encoder_t *enc = obs_output_get_audio_encoder(stream->output, i);
-		if (!enc)
+		if (!enc) {
+			stream->audio_codec[i] = AUDIO_CODEC_NONE;
 			continue;
+		}
 
 		const char *codec = obs_encoder_get_codec(enc);
 		stream->audio_codec[i] = to_audio_type(codec);
@@ -1408,9 +1410,9 @@ static bool init_connect(struct rtmp_stream *stream)
 		obs_data_release(settings);
 	}
 
-	da_reserve(stream->dbr_interpolation_table, 2);
-	da_push_back_new(stream->dbr_interpolation_table);
-	struct dbr_interpolation_point *dbr_point = da_push_back_new(stream->dbr_interpolation_table);
+	da_clear(stream->dbr_interpolation_table);
+	da_resize(stream->dbr_interpolation_table, 2);
+	struct dbr_interpolation_point *dbr_point = &stream->dbr_interpolation_table.array[1];
 
 	/* Determine if the stream is multitrack by checking for any encoder beyond index 0 */
 	bool is_multitrack = false;
@@ -1423,8 +1425,10 @@ static bool init_connect(struct rtmp_stream *stream)
 
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; ++i) {
 		obs_encoder_t *enc = obs_output_get_video_encoder2(stream->output, i);
-		if (!enc)
+		if (!enc) {
+			stream->video_codec[i] = CODEC_NONE;
 			continue;
+		}
 
 		const char *codec = obs_encoder_get_codec(enc);
 		stream->video_codec[i] = to_video_type(codec);
@@ -1462,6 +1466,7 @@ static bool init_connect(struct rtmp_stream *stream)
 	stream->dbr_data_size = 0;
 	stream->dbr_orig_bitrate = (long)overall_video_bitrate;
 	stream->dbr_cur_bitrate = stream->dbr_orig_bitrate;
+	stream->dbr_prev_bitrate = 0;
 	stream->dbr_est_bitrate = 0;
 	stream->dbr_inc_bitrate = stream->dbr_orig_bitrate / DBR_INC_RATE;
 	stream->dbr_inc_timeout = 0;
