@@ -16,6 +16,7 @@
 ******************************************************************************/
 
 #include "mp4-mux.h"
+#include "../recording-split.h"
 
 #include <inttypes.h>
 
@@ -225,6 +226,7 @@ static void *mp4_output_create_internal(obs_data_t *settings, obs_output_t *outp
 	pthread_mutex_init(&out->last_file_mutex, NULL);
 
 	signal_handler_t *sh = obs_output_get_signal_handler(output);
+	signal_handler_add(sh, RESOLVE_SPLIT_FILE_SIGNAL);
 	signal_handler_add(sh, "void file_changed(string next_file)");
 
 	proc_handler_t *ph = obs_output_get_proc_handler(output);
@@ -287,7 +289,7 @@ static void parse_custom_options(struct mp4_output *out, const char *opts_str)
 	out->flags = flags;
 }
 
-static void generate_filename(struct mp4_output *out, struct dstr *dst, bool overwrite);
+static void generate_filename(struct mp4_output *out, struct dstr *dst, bool splitting);
 
 static bool mp4_output_start(void *data)
 {
@@ -315,7 +317,7 @@ static bool mp4_output_start(void *data)
 	if (path && *path) {
 		dstr_copy(&out->path, path);
 	} else {
-		generate_filename(out, &out->path, out->allow_overwrite);
+		generate_filename(out, &out->path, false);
 		info("Output path not specified. Using generated path '%s'", out->path.array);
 	}
 
@@ -401,7 +403,7 @@ static void find_best_filename(struct dstr *path, bool space)
 	}
 }
 
-static void generate_filename(struct mp4_output *out, struct dstr *dst, bool overwrite)
+static void generate_filename(struct mp4_output *out, struct dstr *dst, bool splitting)
 {
 	obs_data_t *settings = obs_output_get_settings(out->output);
 	const char *dir = obs_data_get_string(settings, "directory");
@@ -426,7 +428,8 @@ static void generate_filename(struct mp4_output *out, struct dstr *dst, bool ove
 		*slash = '/';
 	}
 
-	if (!overwrite)
+	bool needs_unique_path = splitting ? !resolve_split_filename(out->output, dst, false) : !out->allow_overwrite;
+	if (needs_unique_path)
 		find_best_filename(dst, space);
 
 	bfree(filename);
@@ -459,7 +462,7 @@ static bool change_file(struct mp4_output *out, struct encoder_packet *pkt)
 	info("File split complete. Finalization took %" PRIu64 " ms.", (os_gettime_ns() - start_time) / 1000000);
 
 	/* open new file */
-	generate_filename(out, &out->path, false);
+	generate_filename(out, &out->path, true);
 	info("Changing output file to '%s'", out->path.array);
 
 	if (!buffered_file_serializer_init(&out->serializer, out->path.array, out->buffer_size, out->chunk_size)) {

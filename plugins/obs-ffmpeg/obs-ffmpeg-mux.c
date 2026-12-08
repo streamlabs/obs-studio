@@ -17,6 +17,7 @@
 #include "ffmpeg-mux/ffmpeg-mux.h"
 #include "obs-ffmpeg-mux.h"
 #include "obs-ffmpeg-formats.h"
+#include "../recording-split.h"
 
 #include <libavformat/avformat.h>
 
@@ -106,6 +107,7 @@ static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 	proc_handler_t *ph = obs_output_get_proc_handler(output);
 	proc_handler_add(ph, "void get_last_file(out string path)", get_last_file, stream);
 	signal_handler_t *sh = obs_output_get_signal_handler(output);
+	signal_handler_add(sh, RESOLVE_SPLIT_FILE_SIGNAL);
 	signal_handler_add(sh, "void file_changed(string next_file)");
 
 	proc_handler_add(ph, "void split_file(out bool split_file_enabled)", split_file_proc, stream);
@@ -542,7 +544,7 @@ static void find_best_filename(struct dstr *path, bool space)
 	}
 }
 
-static void generate_filename(struct ffmpeg_muxer *stream, struct dstr *dst, bool overwrite)
+static void generate_filename(struct ffmpeg_muxer *stream, struct dstr *dst, bool splitting)
 {
 	obs_data_t *settings = obs_output_get_settings(stream->output);
 	const char *dir = obs_data_get_string(settings, "directory");
@@ -567,7 +569,8 @@ static void generate_filename(struct ffmpeg_muxer *stream, struct dstr *dst, boo
 		*slash = '/';
 	}
 
-	if (!overwrite)
+	if (splitting && !resolve_split_filename(stream->output, dst, stream->allow_overwrite) &&
+	    !stream->allow_overwrite)
 		find_best_filename(dst, space);
 
 	bfree(filename);
@@ -708,7 +711,7 @@ static bool send_new_filename(struct ffmpeg_muxer *stream, const char *filename)
 
 static bool prepare_split_file(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
 {
-	generate_filename(stream, &stream->path, stream->allow_overwrite);
+	generate_filename(stream, &stream->path, true);
 	info("Changing output file to '%s'", stream->path.array);
 
 	if (!send_new_filename(stream, stream->path.array)) {
@@ -1171,7 +1174,7 @@ static void replay_buffer_save(struct ffmpeg_muxer *stream)
 	signal_handler_signal(sh, "saving", &cd);
 	calldata_free(&cd);
 
-	generate_filename(stream, &stream->path, true);
+	generate_filename(stream, &stream->path, false);
 
 	os_atomic_set_bool(&stream->muxing, true);
 	stream->mux_thread_joinable = pthread_create(&stream->mux_thread, NULL, replay_buffer_mux_thread, stream) == 0;
