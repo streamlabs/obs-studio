@@ -604,6 +604,41 @@ TEST_CASE("Audio routing keeps shared source visibility independent between canv
 	fixture.check_levels(kLevel, kLevel);
 }
 
+TEST_CASE("Monitoring shortcuts preserve program audio on the assigned track",
+	  "[core][audio][monitoring][routing][graphics]")
+{
+	AudioRoutingFixture fixture;
+	obs_set_audio_monitoring_device("Unused test device", "unused-routing-test-device");
+	auto *source = fixture.input.get();
+	auto *scene = fixture.scene("monitored source");
+	fixture.add(scene, source, fixture.canvases[0]);
+	fixture.publish(scene);
+
+	auto check_program = [&](float expected) {
+		CHECK_FALSE(obs_source_muted(source));
+		CHECK(obs_source_get_audio_mixers(source) == 1);
+		fixture.check_levels(expected, 0.0f, 350ms);
+	};
+
+	obs_source_set_monitoring_type(source, OBS_MONITORING_TYPE_MONITOR_ONLY);
+	check_program(0.0f);
+	obs_source_set_monitoring_enabled(source, false);
+	CHECK_FALSE(obs_source_get_monitoring_enabled(source));
+	check_program(0.0f);
+	obs_source_set_monitoring_enabled(source, true);
+	CHECK(obs_source_get_monitoring_type(source) == OBS_MONITORING_TYPE_MONITOR_ONLY);
+	check_program(0.0f);
+
+	obs_source_set_monitoring_enabled(source, false);
+	obs_source_set_monitoring_type(source, OBS_MONITORING_TYPE_NONE);
+	check_program(kLevel);
+	obs_source_set_monitoring_enabled(source, true);
+	CHECK(obs_source_get_monitoring_type(source) == OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
+	check_program(kLevel);
+	obs_source_set_monitoring_enabled(source, false);
+	check_program(kLevel);
+}
+
 TEST_CASE("Audio routing intersects nested canvas paths and hidden ancestors", "[core][audio][routing][graphics]")
 {
 	AudioRoutingFixture fixture;

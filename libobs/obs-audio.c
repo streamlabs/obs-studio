@@ -851,7 +851,7 @@ static inline bool should_silence_monitored_source(obs_source_t *source, obs_sou
 	if (!dup_src || !obs_source_active(dup_src))
 		return false;
 
-	if (dup_src->monitoring_type == OBS_MONITORING_TYPE_MONITOR_ONLY)
+	if (obs_monitoring_type_suppresses_output(dup_src->monitoring_type))
 		return false;
 
 	bool fader_muted = close_float(dup_src->volume, 0.0f, 0.0001f);

@@ -1842,7 +1842,7 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 		source->last_sync_offset = sync_offset;
 	}
 
-	if (source->monitoring_type != OBS_MONITORING_TYPE_MONITOR_ONLY) {
+	if (!obs_monitoring_type_suppresses_output(source->monitoring_type)) {
 		if (push_back && source->audio_ts)
 			source_output_audio_push_back(source, &in, config);
 		else
@@ -4012,7 +4012,7 @@ void obs_source_show_preloaded_video(obs_source_t *source)
 	obs_leave_graphics();
 
 	pthread_mutex_lock(&source->audio_buf_mutex);
-	sys_ts = (source->monitoring_type != OBS_MONITORING_TYPE_MONITOR_ONLY) ? os_gettime_ns() : 0;
+	sys_ts = obs_monitoring_type_suppresses_output(source->monitoring_type) ? 0 : os_gettime_ns();
 	reset_audio_timing(source, source->last_frame_ts, sys_ts);
 	reset_audio_data(source, sys_ts);
 	pthread_mutex_unlock(&source->audio_buf_mutex);
@@ -5884,14 +5884,19 @@ void obs_source_remove_audio_capture_callback(obs_source_t *source, obs_source_a
 	pthread_mutex_unlock(&source->audio_cb_mutex);
 }
 
+bool obs_monitoring_type_suppresses_output(enum obs_monitoring_type type)
+{
+	return type == OBS_MONITORING_TYPE_MONITOR_ONLY || type == OBS_MONITORING_TYPE_MONITOR_ONLY_DISABLED;
+}
+
 static void set_source_monitoring_type(obs_source_t *source, enum obs_monitoring_type type)
 {
 	if (source->monitoring_type == type) {
 		return;
 	}
 
-	bool was_on = source->monitoring_type != OBS_MONITORING_TYPE_NONE;
-	bool enabled = type != OBS_MONITORING_TYPE_NONE;
+	bool was_on = monitoring_type_enabled(source->monitoring_type);
+	bool enabled = monitoring_type_enabled(type);
 	struct calldata data;
 	uint8_t stack[128];
 
@@ -5908,7 +5913,6 @@ static void set_source_monitoring_type(obs_source_t *source, enum obs_monitoring
 	}
 
 	source->monitoring_type = type;
-	source->monitoring_enabled = enabled;
 	if (was_on != enabled) {
 		if (enabled) {
 			source->monitor = audio_monitor_create(source);
@@ -5924,16 +5928,18 @@ void obs_source_set_monitoring_enabled(obs_source_t *source, bool enabled)
 	if (!obs_source_valid(source, "obs_source_set_monitoring_enabled")) {
 		return;
 	}
-	if (source->monitoring_enabled == enabled) {
-		return;
-	}
-
-	set_source_monitoring_type(source, enabled ? OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT : OBS_MONITORING_TYPE_NONE);
+	enum obs_monitoring_type type;
+	if (obs_monitoring_type_suppresses_output(source->monitoring_type))
+		type = enabled ? OBS_MONITORING_TYPE_MONITOR_ONLY : OBS_MONITORING_TYPE_MONITOR_ONLY_DISABLED;
+	else
+		type = enabled ? OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT : OBS_MONITORING_TYPE_NONE;
+	set_source_monitoring_type(source, type);
 }
 
 bool obs_source_get_monitoring_enabled(const obs_source_t *source)
 {
-	return obs_source_valid(source, "obs_source_get_monitoring_enabled") ? source->monitoring_enabled : false;
+	return obs_source_valid(source, "obs_source_get_monitoring_enabled") &&
+	       monitoring_type_enabled(source->monitoring_type);
 }
 
 void obs_source_set_monitoring_type(obs_source_t *source, enum obs_monitoring_type type)

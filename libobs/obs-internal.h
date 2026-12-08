@@ -1121,7 +1121,6 @@ struct obs_source {
 	/* audio monitoring */
 	struct audio_monitor *monitor;
 	enum obs_monitoring_type monitoring_type;
-	bool monitoring_enabled;
 	obs_hotkey_pair_id monitor_on_off_key;
 
 	/* media action queue */
@@ -1134,6 +1133,11 @@ struct obs_source {
 	/* canvas this source belongs to (only used for scenes) */
 	obs_weak_canvas_t *canvas;
 };
+
+static inline bool monitoring_type_enabled(enum obs_monitoring_type type)
+{
+	return type == OBS_MONITORING_TYPE_MONITOR_ONLY || type == OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT;
+}
 
 extern void set_source_audio_output_buf_size(struct obs_source *source, size_t canvases);
 extern float *get_source_audio_output_buf(const struct obs_source *source, size_t canvas_idx, size_t mix_idx,

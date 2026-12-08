@@ -326,6 +326,43 @@ TEST_CASE("Boolean monitoring API preserves monitor-only mode and reports mode c
 	CHECK(obs_source_get_audio_mixers(source.get()) == original_mixers);
 }
 
+TEST_CASE("Disabled monitor-only routing survives save and reload", "[core][audio][monitoring]")
+{
+	ObsShutdownGuard shutdown;
+	REQUIRE(obs_startup("en-US", nullptr, nullptr));
+	register_audio_source();
+	const obs_audio_info info{48000, SPEAKERS_STEREO};
+	REQUIRE(obs_reset_audio(&info));
+	Source source(obs_source_create("audio-config-test-input", "monitor-only persistence", nullptr, nullptr),
+		      obs_source_release);
+	REQUIRE(source);
+	obs_source_set_audio_mixers(source.get(), 0x15);
+	obs_source_set_monitoring_type(source.get(), OBS_MONITORING_TYPE_MONITOR_ONLY);
+	obs_source_set_monitoring_enabled(source.get(), false);
+	std::unique_ptr<obs_data_t, decltype(&obs_data_release)> saved(obs_save_source(source.get()), obs_data_release);
+	REQUIRE(saved);
+	CHECK(obs_data_get_int(saved.get(), "monitoring_type") == OBS_MONITORING_TYPE_MONITOR_ONLY);
+	CHECK(obs_data_has_user_value(saved.get(), "monitoring_enabled"));
+	CHECK_FALSE(obs_data_get_bool(saved.get(), "monitoring_enabled"));
+
+	source.reset();
+	source.reset(obs_load_source(saved.get()));
+	REQUIRE(source);
+	CHECK(obs_source_get_monitoring_type(source.get()) == OBS_MONITORING_TYPE_MONITOR_ONLY_DISABLED);
+	CHECK_FALSE(obs_source_get_monitoring_enabled(source.get()));
+	CHECK_FALSE(obs_source_muted(source.get()));
+	CHECK(obs_source_get_audio_mixers(source.get()) == 0x15);
+	obs_source_set_monitoring_enabled(source.get(), true);
+	CHECK(obs_source_get_monitoring_type(source.get()) == OBS_MONITORING_TYPE_MONITOR_ONLY);
+
+	source.reset();
+	obs_data_erase(saved.get(), "monitoring_enabled");
+	source.reset(obs_load_source(saved.get()));
+	REQUIRE(source);
+	CHECK(obs_source_get_monitoring_type(source.get()) == OBS_MONITORING_TYPE_MONITOR_ONLY);
+	CHECK(obs_source_get_monitoring_enabled(source.get()));
+}
+
 TEST_CASE("Audio tasks allow another thread to queue work while a task is running", "[core][audio][tasks]")
 {
 	struct TaskGate {

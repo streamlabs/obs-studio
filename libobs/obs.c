@@ -3344,9 +3344,16 @@ static obs_source_t *obs_load_source_type(obs_data_t *source_data, bool is_priva
 	}
 
 	if (obs_data_has_user_value(source_data, "monitoring_type") || prev_ver < MAKE_SEMANTIC_VERSION(33, 0, 0)) {
+		if (monitoring_type == OBS_MONITORING_TYPE_MONITOR_ONLY &&
+		    obs_data_has_user_value(source_data, "monitoring_enabled") &&
+		    !obs_data_get_bool(source_data, "monitoring_enabled"))
+			monitoring_type = OBS_MONITORING_TYPE_MONITOR_ONLY_DISABLED;
 		obs_source_set_monitoring_type(source, (enum obs_monitoring_type)monitoring_type);
 	} else {
-		obs_source_set_monitoring_enabled(source, obs_data_get_bool(source_data, "monitoring_enabled"));
+		bool enabled = obs_data_get_bool(source_data, "monitoring_enabled");
+		if (enabled != obs_source_get_monitoring_enabled(source))
+			obs_source_set_monitoring_type(source, enabled ? OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT
+								       : OBS_MONITORING_TYPE_NONE);
 	}
 
 	obs_data_release(source->private_settings);
@@ -3449,7 +3456,7 @@ obs_data_t *obs_save_source(obs_source_t *source)
 	uint64_t ptm_delay = obs_source_get_push_to_mute_delay(source);
 	bool push_to_talk = obs_source_push_to_talk_enabled(source);
 	uint64_t ptt_delay = obs_source_get_push_to_talk_delay(source);
-	bool monitoring = obs_source_get_monitoring_enabled(source);
+	enum obs_monitoring_type monitoring_type = obs_source_get_monitoring_type(source);
 	int di_mode = (int)obs_source_get_deinterlace_mode(source);
 	int di_order = (int)obs_source_get_deinterlace_field_order(source);
 	obs_canvas_t *canvas = obs_source_get_canvas(source);
@@ -3485,8 +3492,12 @@ obs_data_t *obs_save_source(obs_source_t *source)
 	obs_data_set_obj(source_data, "hotkeys", hotkey_data);
 	obs_data_set_int(source_data, "deinterlace_mode", di_mode);
 	obs_data_set_int(source_data, "deinterlace_field_order", di_order);
-	obs_data_set_int(source_data, "monitoring_type", (int)obs_source_get_monitoring_type(source));
-	obs_data_set_bool(source_data, "monitoring_enabled", monitoring);
+	/* Older readers understand Monitor Only and will still keep this source off program. */
+	enum obs_monitoring_type saved_type = monitoring_type == OBS_MONITORING_TYPE_MONITOR_ONLY_DISABLED
+						      ? OBS_MONITORING_TYPE_MONITOR_ONLY
+						      : monitoring_type;
+	obs_data_set_int(source_data, "monitoring_type", (int)saved_type);
+	obs_data_set_bool(source_data, "monitoring_enabled", monitoring_type_enabled(monitoring_type));
 
 	if (canvas) {
 		obs_data_set_string(source_data, "canvas_uuid", obs_canvas_get_uuid(canvas));

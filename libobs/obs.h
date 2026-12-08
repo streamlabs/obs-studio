@@ -1582,7 +1582,11 @@ enum obs_monitoring_type {
 	OBS_MONITORING_TYPE_NONE,
 	OBS_MONITORING_TYPE_MONITOR_ONLY,
 	OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT,
+	OBS_MONITORING_TYPE_MONITOR_ONLY_DISABLED,
 };
+
+#define LIBOBS_HAS_MONITOR_ONLY_DISABLED 1
+EXPORT bool obs_monitoring_type_suppresses_output(enum obs_monitoring_type type);
 
 EXPORT void obs_source_set_monitoring_enabled(obs_source_t *source, bool enabled);
 EXPORT bool obs_source_get_monitoring_enabled(const obs_source_t *source);

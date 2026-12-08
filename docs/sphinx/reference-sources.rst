@@ -1217,9 +1217,17 @@ General Source Functions
 
    Sets/gets the desktop audio monitoring type.
 
-   :param order: | OBS_MONITORING_TYPE_NONE - Do not monitor
+   :param type:  | OBS_MONITORING_TYPE_NONE - Send to outputs with monitoring off
                  | OBS_MONITORING_TYPE_MONITOR_ONLY - Send to monitor device, no outputs
                  | OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT - Send to monitor device and outputs
+                 | OBS_MONITORING_TYPE_MONITOR_ONLY_DISABLED - Send to neither the monitor device nor outputs
+
+---------------------
+
+.. function:: bool obs_monitoring_type_suppresses_output(enum obs_monitoring_type type)
+
+   Returns true for both Monitor Only modes. These modes keep audio off program
+   regardless of the source's selected tracks or mute state.
 
 ---------------------
 
@@ -1227,7 +1235,8 @@ General Source Functions
               bool obs_source_get_monitoring_enabled(const obs_source_t *source)
               
 
-   Sets/gets the audio monitoring enabled state for the source.
+   Sets/gets whether the source plays on the monitoring device. Toggling
+   monitoring preserves whether the source is routed to program outputs.
 
    .. versionadded:: 33.0
 
