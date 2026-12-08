@@ -95,6 +95,11 @@ if(TARGET obs-outputs)
 endif()
 if(OS_WINDOWS)
   target_sources(libobs_unit_tests PRIVATE test-file-opening-windows.cpp)
+  target_sources(
+    libobs_unit_tests
+    PRIVATE test-decoder-selection-windows.cpp ../../shared/media-playback/media-playback/decoder-selection.c
+  )
+  target_link_libraries(libobs_unit_tests PRIVATE FFmpeg::avcodec FFmpeg::avutil)
   add_dependencies(libobs_unit_tests OBS::libobs-d3d11)
   target_compile_definitions(
     libobs_unit_tests

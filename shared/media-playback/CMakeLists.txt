@@ -13,6 +13,7 @@ target_sources(
     media-playback/closest-format.h
     media-playback/decode.c
     media-playback/decode.h
+    media-playback/decoder-selection.c
     media-playback/media-playback.c
     media-playback/media-playback.h
     media-playback/media.c
