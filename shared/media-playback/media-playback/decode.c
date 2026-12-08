@@ -42,7 +42,7 @@ static bool has_hw_type(const AVCodec *c, enum AVHWDeviceType type, enum AVPixel
 	return false;
 }
 
-static void init_hw_decoder(struct mp_decode *d, AVCodecContext *c)
+static int init_hw_decoder(struct mp_decode *d, AVCodecContext *c)
 {
 	enum AVHWDeviceType *priority = hw_priority;
 	AVBufferRef *hw_ctx = NULL;
@@ -52,17 +52,22 @@ static void init_hw_decoder(struct mp_decode *d, AVCodecContext *c)
 			int ret = av_hwdevice_ctx_create(&hw_ctx, *priority, NULL, NULL, 0);
 			if (ret == 0)
 				break;
+			if (ret == AVERROR(ENOMEM))
+				return ret;
 		}
 
 		priority++;
 	}
 
 	if (hw_ctx) {
-		c->hw_device_ctx = av_buffer_ref(hw_ctx);
-		c->opaque = d;
 		d->hw_ctx = hw_ctx;
+		c->hw_device_ctx = av_buffer_ref(hw_ctx);
+		if (!c->hw_device_ctx)
+			return AVERROR(ENOMEM);
+		c->opaque = d;
 		d->hw = true;
 	}
+	return 0;
 }
 
 static int mp_open_codec(struct mp_decode *d, bool hw)
@@ -73,17 +78,18 @@ static int mp_open_codec(struct mp_decode *d, bool hw)
 	c = avcodec_alloc_context3(d->codec);
 	if (!c) {
 		blog(LOG_WARNING, "MP: Failed to allocate context");
-		return -1;
+		return AVERROR(ENOMEM);
 	}
 
 	ret = avcodec_parameters_to_context(c, d->stream->codecpar);
 	if (ret < 0)
 		goto fail;
 
-	d->hw = false;
-
-	if (hw)
-		init_hw_decoder(d, c);
+	if (hw) {
+		ret = init_hw_decoder(d, c);
+		if (ret < 0)
+			goto fail;
+	}
 
 	if (c->thread_count == 1 && c->codec_id != AV_CODEC_ID_PNG && c->codec_id != AV_CODEC_ID_TIFF &&
 	    c->codec_id != AV_CODEC_ID_JPEG2000 && c->codec_id != AV_CODEC_ID_MPEG4 && c->codec_id != AV_CODEC_ID_WEBP)
@@ -98,8 +104,9 @@ static int mp_open_codec(struct mp_decode *d, bool hw)
 
 fail:
 	avcodec_free_context(&c);
-	avcodec_free_context(&d->decoder);
-
+	av_buffer_unref(&d->hw_ctx);
+	d->hw = false;
+	d->hw_format = AV_PIX_FMT_NONE;
 	return ret;
 }
 
@@ -169,9 +176,10 @@ bool mp_decode_init(mp_media_t *m, enum AVMediaType type, bool hw)
 		return false;
 	}
 
-	ret = mp_open_codec(d, hw);
+	ret = mp_open_decoder(d, hw, mp_open_codec);
 	if (ret < 0) {
-		blog(LOG_WARNING, "MP: Failed to open %s decoder: %s", av_get_media_type_string(type), av_err2str(ret));
+		blog(LOG_WARNING, "MP: Failed to open %s decoder '%s': %s", av_get_media_type_string(type),
+		     d->codec->name, av_err2str(ret));
 		return false;
 	}
 

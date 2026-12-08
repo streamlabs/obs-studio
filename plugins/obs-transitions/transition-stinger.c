@@ -36,7 +36,6 @@ struct stinger_info {
 	float transition_b_mul;
 	bool transitioning;
 	bool transition_point_is_frame;
-	int monitoring_type;
 	enum fade_style fade_style;
 	enum fit_style fit_style;
 
@@ -147,8 +146,17 @@ static void stinger_update(void *data, obs_data_t *settings)
 		obs_source_set_muted(s->matte_source, true);
 	}
 
-	s->monitoring_type = (int)obs_data_get_int(settings, "audio_monitoring");
-	obs_source_set_monitoring_type(s->media_source, s->monitoring_type);
+	if (obs_data_has_user_value(settings, "enable_monitoring")) {
+		// Early OBS 33 builds saved a checkbox. Keep an explicit three-way mode if both keys are present.
+		if (!obs_data_has_user_value(settings, "audio_monitoring")) {
+			bool enabled = obs_data_get_bool(settings, "enable_monitoring");
+			obs_data_set_int(settings, "audio_monitoring",
+					 enabled ? OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT : OBS_MONITORING_TYPE_NONE);
+		}
+		obs_data_unset_user_value(settings, "enable_monitoring");
+	}
+	enum obs_monitoring_type mode = (enum obs_monitoring_type)obs_data_get_int(settings, "audio_monitoring");
+	obs_source_set_monitoring_type(s->media_source, mode);
 
 	s->fade_style = (enum fade_style)obs_data_get_int(settings, "audio_fade_style");
 
@@ -237,6 +245,7 @@ static void stinger_destroy(void *data)
 
 static void stinger_defaults(obs_data_t *settings)
 {
+	obs_data_set_default_int(settings, "audio_monitoring", OBS_MONITORING_TYPE_NONE);
 	obs_data_set_default_bool(settings, "hw_decode", true);
 	obs_data_set_default_int(settings, "volume", 100);
 }
