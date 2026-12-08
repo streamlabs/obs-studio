@@ -11,6 +11,9 @@ add_library(OBS::libobs-winrt ALIAS libobs-winrt)
 
 target_sources(libobs-winrt PRIVATE winrt-capture.cpp winrt-capture.h winrt-dispatch.cpp winrt-dispatch.h)
 
+# C++/WinRT's SDK headers need standard coroutine support in C++17 mode.
+target_compile_options(libobs-winrt PRIVATE $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/await:strict>)
+
 target_precompile_headers(
   libobs-winrt
   PRIVATE
