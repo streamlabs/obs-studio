@@ -272,8 +272,9 @@ static OSStatus session_set_prop(VTCompressionSessionRef session, CFStringRef ke
 	return VTSessionSetProperty(session, key, val);
 }
 
-static OSStatus session_set_bitrate(VTCompressionSessionRef session, const char *rate_control, int new_bitrate,
-				    float quality, bool limit_bitrate, int max_bitrate, double max_bitrate_window)
+static OSStatus session_set_bitrate(VTCompressionSessionRef session, bool hw_enc, const char *rate_control,
+				    int new_bitrate, float quality, bool limit_bitrate, int max_bitrate,
+				    double max_bitrate_window)
 {
 	OSStatus code;
 
@@ -285,7 +286,10 @@ static OSStatus session_set_bitrate(VTCompressionSessionRef session, const char 
 		can_limit_bitrate = true;
 
 		if (__builtin_available(macOS 13.0, *)) {
-			if (is_apple_silicon) {
+			if (!hw_enc) {
+				VT_LOG(LOG_WARNING, "CBR support for VideoToolbox encoder requires hardware encoding. "
+						    "Will use ABR instead.");
+			} else if (is_apple_silicon) {
 				compressionPropertyKey = kVTCompressionPropertyKey_ConstantBitRate;
 				can_limit_bitrate = false;
 			} else {
@@ -300,7 +304,11 @@ static OSStatus session_set_bitrate(VTCompressionSessionRef session, const char 
 		compressionPropertyKey = kVTCompressionPropertyKey_AverageBitRate;
 		can_limit_bitrate = true;
 	} else if (strcmp(rate_control, "CRF") == 0) {
-		if (is_apple_silicon) {
+		if (!hw_enc) {
+			VT_LOG(LOG_WARNING, "CRF support for VideoToolbox encoder requires hardware encoding. "
+					    "Will use ABR instead.");
+			compressionPropertyKey = kVTCompressionPropertyKey_AverageBitRate;
+		} else if (is_apple_silicon) {
 			compressionPropertyKey = kVTCompressionPropertyKey_Quality;
 			code = session_set_prop_float(session, compressionPropertyKey, quality);
 			if (code != noErr) {
@@ -567,12 +575,14 @@ static OSStatus create_encoder(struct vt_encoder *enc)
 		CFRelease(session_properties);
 
 		if (code != noErr) {
+			log_osstatus(LOG_ERROR, enc, "setting session properties", code);
 			return code;
 		}
 
-		code = session_set_bitrate(s, enc->rate_control, enc->bitrate, enc->quality, enc->limit_bitrate,
-					   enc->rc_max_bitrate, enc->rc_max_bitrate_window);
+		code = session_set_bitrate(s, enc->hw_enc, enc->rate_control, enc->bitrate, enc->quality,
+					   enc->limit_bitrate, enc->rc_max_bitrate, enc->rc_max_bitrate_window);
 		if (code != noErr) {
+			log_osstatus(LOG_ERROR, enc, "setting bitrate on session", code);
 			return code;
 		}
 
@@ -601,11 +611,13 @@ static OSStatus create_encoder(struct vt_encoder *enc)
 
 	code = session_set_colorspace(s, enc->colorspace);
 	if (code != noErr) {
+		log_osstatus(LOG_ERROR, enc, "setting colorspace on session", code);
 		return code;
 	}
 
 	code = VTCompressionSessionPrepareToEncodeFrames(s);
 	if (code != noErr) {
+		log_osstatus(LOG_ERROR, enc, "VTCompressionSessionPrepareToEncodeFrames", code);
 		return code;
 	}
 
@@ -770,7 +782,7 @@ static bool vt_update(void *data, obs_data_t *settings)
 	if (old_bitrate == enc->bitrate && old_limit_bitrate == enc->limit_bitrate)
 		return true;
 
-	OSStatus code = session_set_bitrate(enc->session, enc->rate_control, enc->bitrate, enc->quality,
+	OSStatus code = session_set_bitrate(enc->session, enc->hw_enc, enc->rate_control, enc->bitrate, enc->quality,
 					    enc->limit_bitrate, enc->rc_max_bitrate, enc->rc_max_bitrate_window);
 	if (code != noErr)
 		VT_BLOG(LOG_WARNING, "Failed to set bitrate to session");
