@@ -821,9 +821,6 @@ static OBSOutputs SetupOBSOutput(QWidget *parent, const QString &multitrack_vide
 	}
 
 	OBSDataAutoRelease settings = obs_output_get_settings(output);
-	// Only set interpolation_table_data if every encoder has interpolation points. Partial data would
-	// fail validation in the output plugin and disable DBR. Omitting it lets the output use its default
-	// linear interpolation (proportional scaling from 0 to max bitrate).
 	bool has_interpolation_data = std::all_of(bitrate_interpolation_array.begin(),
 						  bitrate_interpolation_array.end(),
 						  [](const json &arr) { return !arr.empty(); });

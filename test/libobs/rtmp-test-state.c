@@ -6,7 +6,7 @@ bool test_rtmp_connecting(obs_output_t *output)
 	return os_atomic_load_bool(&stream->connecting);
 }
 
-bool test_rtmp_has_default_bitrates(obs_output_t *output, long primary, long secondary)
+bool test_rtmp_has_bitrate_targets(obs_output_t *output, long primary, long secondary)
 {
 	struct rtmp_stream *stream = obs_obj_get_data(output);
 	if (!stream->dbr_enabled || stream->dbr_interpolation_table.num != 2)

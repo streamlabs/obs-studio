@@ -4,11 +4,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <memory>
+#include <string>
 #include <thread>
 
 extern "C" bool test_rtmp_connecting(obs_output_t *output);
-extern "C" bool test_rtmp_has_default_bitrates(obs_output_t *output, long primary, long secondary);
+extern "C" bool test_rtmp_has_bitrate_targets(obs_output_t *output, long primary, long secondary);
 
 namespace {
 struct ObsShutdownGuard {
@@ -42,7 +44,7 @@ void registerEncoder(const char *id, const char *codec, obs_encoder_type type)
 	obs_register_encoder(&encoder);
 }
 
-TEST_CASE("Restarting RTMP rebuilds the track configuration after removing an AV1 encoder", "[output][rtmp]")
+TEST_CASE("RTMP initializes dynamic bitrate targets for each connection", "[output][rtmp]")
 {
 	REQUIRE(obs_startup("en-US", nullptr, nullptr));
 	ObsShutdownGuard shutdown;
@@ -117,7 +119,12 @@ TEST_CASE("Restarting RTMP rebuilds the track configuration after removing an AV
 			*static_cast<std::atomic_int *>(data) = static_cast<int>(calldata_int(params, "code"));
 		},
 		&stopCode);
-	const auto start = [&] {
+	const auto start = [&](const char *targets = nullptr) {
+		if (targets) {
+			OBSDataAutoRelease settings = obs_data_create();
+			obs_data_set_string(settings, "interpolation_table_data", targets);
+			obs_output_update(output, settings);
+		}
 		stopCode = OBS_OUTPUT_SUCCESS;
 		REQUIRE(obs_output_start(output));
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -128,10 +135,51 @@ TEST_CASE("Restarting RTMP rebuilds the track configuration after removing an AV
 		REQUIRE(stopCode.load() == OBS_OUTPUT_BAD_PATH);
 	};
 
-	start();
-	REQUIRE(test_rtmp_has_default_bitrates(output, 4000, 1000));
-	obs_output_set_video_encoder2(output, nullptr, 1);
-	start();
-	CHECK(test_rtmp_has_default_bitrates(output, 4000, 0));
+	SECTION("Restarting RTMP rebuilds the track configuration after removing an AV1 encoder")
+	{
+		start();
+		REQUIRE(test_rtmp_has_bitrate_targets(output, 4000, 1000));
+		obs_output_set_video_encoder2(output, nullptr, 1);
+		start();
+		CHECK(test_rtmp_has_bitrate_targets(output, 4000, 0));
+	}
+
+	SECTION("Valid custom targets replace the default bitrates")
+	{
+		start("[[0,3500],[0,800]]");
+		CHECK(test_rtmp_has_bitrate_targets(output, 3500, 800));
+	}
+
+	SECTION("Missing custom targets fall back to both encoders' default bitrates")
+	{
+		SECTION("The first encoder has no targets")
+		{
+			start("[[],[0,800]]");
+		}
+		SECTION("The second encoder is missing its final target")
+		{
+			start("[[0,3500],[0]]");
+		}
+		CHECK(test_rtmp_has_bitrate_targets(output, 4000, 1000));
+	}
+
+	SECTION("A non-integer custom target falls back to both encoders' default bitrates")
+	{
+		start(R"([[0,3500],[0,"800"]])");
+		CHECK(test_rtmp_has_bitrate_targets(output, 4000, 1000));
+	}
+
+	SECTION("A negative custom target falls back to both encoders' default bitrates")
+	{
+		start("[[0,3500],[0,-1]]");
+		CHECK(test_rtmp_has_bitrate_targets(output, 4000, 1000));
+	}
+
+	SECTION("Custom targets whose total exceeds the bitrate range fall back to the defaults")
+	{
+		const std::string targets = "[[0," + std::to_string(LONG_MAX) + "],[0,1]]";
+		start(targets.c_str());
+		CHECK(test_rtmp_has_bitrate_targets(output, 4000, 1000));
+	}
 }
 } // namespace

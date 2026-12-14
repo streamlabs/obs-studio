@@ -23,6 +23,7 @@
 #include <obs-hevc.h>
 
 #include <jansson.h>
+#include <limits.h>
 
 #ifdef _WIN32
 #include <util/windows/win-version.h>
@@ -1296,61 +1297,59 @@ static bool build_dbr_interpolation_table(struct rtmp_stream *stream, const char
 		return false;
 	}
 
-	size_t all_array_size = 0;
-	bool malformed_data = false;
-	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; ++i) {
-		obs_encoder_t *enc = obs_output_get_video_encoder2(stream->output, i);
+	DARRAY(struct dbr_interpolation_point) table = {0};
+	const json_t *rows[MAX_OUTPUT_VIDEO_ENCODERS] = {0};
+	size_t levels = 0;
+	for (size_t track = 0; track < MAX_OUTPUT_VIDEO_ENCODERS; ++track) {
+		obs_encoder_t *enc = obs_output_get_video_encoder2(stream->output, track);
 		if (!enc)
 			continue;
 
-		const char *name = obs_encoder_get_name(enc);
-		const json_t *array = json_array_get(root, i);
-		if (!array) {
-			warn("missing bitrate interpolation data for encoder '%s'", name);
-			malformed_data = true;
-			continue;
+		rows[track] = json_array_get(root, track);
+		size_t count = json_array_size(rows[track]);
+		if (!count) {
+			warn("missing bitrate interpolation points for encoder '%s'", obs_encoder_get_name(enc));
+			goto error;
 		}
-
-		size_t size = json_array_size(array);
-		if (!all_array_size) {
-			all_array_size = size;
-			continue;
-		}
-
-		if (all_array_size != size) {
+		if (levels && count != levels) {
 			warn("size %zu of bitrate interpolation data for encoder '%s' does not match overall size %zu",
-			     size, name, all_array_size);
-			malformed_data = true;
+			     count, obs_encoder_get_name(enc), levels);
+			goto error;
 		}
+		levels = count;
 	}
 
-	if (malformed_data)
+	if (!levels)
 		goto error;
 
-	da_clear(stream->dbr_interpolation_table);
-	da_reserve(stream->dbr_interpolation_table, all_array_size);
-	for (size_t i = 0; i < all_array_size; ++i) {
-		struct dbr_interpolation_point *dbr_point = da_push_back_new(stream->dbr_interpolation_table);
-		for (size_t j = 0; j < MAX_OUTPUT_VIDEO_ENCODERS; ++j) {
-			const json_t *array = json_array_get(root, j);
-			if (!array)
+	da_resize(table, levels);
+	for (size_t level = 0; level < levels; ++level) {
+		long total = 0;
+		for (size_t track = 0; track < MAX_OUTPUT_VIDEO_ENCODERS; ++track) {
+			if (!rows[track])
 				continue;
 
-			const json_t *entry = json_array_get(array, i);
+			const json_t *entry = json_array_get(rows[track], level);
 			if (!json_is_integer(entry)) {
-				warn("interpolation entry %zu for track %zu is not an integer (type: %d)", i, j,
-				     json_typeof(entry));
-				malformed_data = true;
-				continue;
+				warn("interpolation entry %zu for track %zu is not an integer", level, track);
+				goto error;
 			}
-			dbr_point->bitrates[j] = (long)json_integer_value(entry);
+			json_int_t bitrate = json_integer_value(entry);
+			if (bitrate < 0 || bitrate > LONG_MAX - total) {
+				warn("bitrate out of range at interpolation entry %zu for track %zu", level, track);
+				goto error;
+			}
+			table.array[level].bitrates[track] = (long)bitrate;
+			total += (long)bitrate;
 		}
 	}
 
+	da_move(stream->dbr_interpolation_table, table);
 	json_decref(root);
 	return true;
 
 error:
+	da_free(table);
 	json_decref(root);
 	return false;
 }
@@ -1480,20 +1479,16 @@ static bool init_connect(struct rtmp_stream *stream)
 		stream->dbr_enabled = false;
 	}
 
-	if (stream->dbr_enabled && !obs_data_has_user_value(settings, OPT_DYN_BITRATE_INTERPOLATION_TABLE_DATA)) {
-		info("Dynamic bitrate using default interpolation");
-	} else if (obs_data_has_user_value(settings, OPT_DYN_BITRATE_INTERPOLATION_TABLE_DATA)) {
-		const char *dbr_interpolation_data =
-			obs_data_get_string(settings, OPT_DYN_BITRATE_INTERPOLATION_TABLE_DATA);
-		if (!build_dbr_interpolation_table(stream, dbr_interpolation_data)) {
-			warn("Loading interpolation settings failed, disabling dynamic bitrate");
-			stream->dbr_enabled = false;
-		} else {
-			info("Successfully loaded dynamic bitrate interpolation settings");
-		}
-	}
-
 	if (stream->dbr_enabled) {
+		if (obs_data_has_user_value(settings, OPT_DYN_BITRATE_INTERPOLATION_TABLE_DATA)) {
+			const char *data = obs_data_get_string(settings, OPT_DYN_BITRATE_INTERPOLATION_TABLE_DATA);
+			if (build_dbr_interpolation_table(stream, data))
+				info("Successfully loaded dynamic bitrate interpolation settings");
+			else
+				warn("Invalid dynamic bitrate settings, using default interpolation");
+		} else {
+			info("Dynamic bitrate using default interpolation");
+		}
 		info("Dynamic bitrate enabled.  Dropped frames begone!");
 	}
 
