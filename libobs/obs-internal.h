@@ -282,6 +282,7 @@ enum view_type {
 	MAIN_VIEW,
 	AUX_VIEW,
 	STUDIO_PREVIEW,
+	BACKSTAGE_VIEW,
 };
 
 struct obs_view {
@@ -1135,6 +1136,8 @@ struct obs_source {
 	obs_weak_canvas_t *canvas;
 
 	volatile long studio_preview_refs;
+	volatile long program_refs;
+	volatile long backstage_mute_refs;
 };
 
 static inline bool monitoring_type_enabled(enum obs_monitoring_type type)
@@ -1142,17 +1145,18 @@ static inline bool monitoring_type_enabled(enum obs_monitoring_type type)
 	return type == OBS_MONITORING_TYPE_MONITOR_ONLY || type == OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT;
 }
 
+static inline bool source_is_backstage_media(const obs_source_t *source)
+{
+	/* A projector or virtual camera keeps the preview active without putting it on program. */
+	return (os_atomic_load_long(&source->studio_preview_refs) ||
+		os_atomic_load_long(&source->backstage_mute_refs)) &&
+	       !os_atomic_load_long(&source->program_refs) && strcmp(source->info.id, "ffmpeg_source") == 0;
+}
+
 static inline bool source_active_for_monitoring(const obs_source_t *source)
 {
-	long active = os_atomic_load_long(&source->activate_refs);
-	if (!active)
-		return false;
-
-	/* Studio Mode can share one Media Source between the preview and the live scene. */
-	long previews = os_atomic_load_long(&source->studio_preview_refs);
-	if (previews && strcmp(source->info.id, "ffmpeg_source") == 0)
-		return active > previews;
-	return !os_atomic_load_bool(&source->on_backstage);
+	return os_atomic_load_bool(&source->enabled) && os_atomic_load_long(&source->activate_refs) > 0 &&
+	       !source_is_backstage_media(source);
 }
 
 extern void set_source_audio_output_buf_size(struct obs_source *source, size_t canvases);
@@ -1284,6 +1288,9 @@ static inline enum gs_color_space convert_video_space(enum video_format format, 
 extern void obs_source_set_texcoords_centered(obs_source_t *source, bool centered);
 extern void obs_source_activate(obs_source_t *source, enum view_type type);
 extern void obs_source_deactivate(obs_source_t *source, enum view_type type);
+extern bool obs_source_can_add_active_child(obs_source_t *parent, obs_source_t *child);
+extern void obs_source_activate_child(obs_source_t *parent, obs_source_t *child);
+extern void obs_source_set_backstage_mute(obs_source_t *source, bool mute);
 extern void obs_source_video_tick(obs_source_t *source, float seconds);
 extern float obs_source_get_target_volume(obs_source_t *source, obs_source_t *target);
 extern uint64_t obs_source_get_last_async_ts(const obs_source_t *source);

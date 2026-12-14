@@ -1328,16 +1328,22 @@ static void hide_source(obs_source_t *source)
 static void activate_tree(obs_source_t *parent, obs_source_t *child, void *param)
 {
 	UNUSED_PARAMETER(parent);
-	if (*(enum view_type *)param == STUDIO_PREVIEW)
+	enum view_type type = *(enum view_type *)param;
+	if (type == STUDIO_PREVIEW)
 		os_atomic_inc_long(&child->studio_preview_refs);
+	else if (type == MAIN_VIEW)
+		os_atomic_inc_long(&child->program_refs);
 	os_atomic_inc_long(&child->activate_refs);
 }
 
 static void deactivate_tree(obs_source_t *parent, obs_source_t *child, void *param)
 {
 	UNUSED_PARAMETER(parent);
+	enum view_type type = *(enum view_type *)param;
+	if (type == MAIN_VIEW)
+		os_atomic_dec_long(&child->program_refs);
 	os_atomic_dec_long(&child->activate_refs);
-	if (*(enum view_type *)param == STUDIO_PREVIEW)
+	if (type == STUDIO_PREVIEW)
 		os_atomic_dec_long(&child->studio_preview_refs);
 }
 
@@ -1365,7 +1371,7 @@ void obs_source_activate(obs_source_t *source, enum view_type type)
 	os_atomic_inc_long(&source->show_refs);
 	obs_source_enum_active_tree(source, show_tree, NULL);
 
-	if (type == MAIN_VIEW || type == STUDIO_PREVIEW) {
+	if (type == MAIN_VIEW || type == STUDIO_PREVIEW || type == BACKSTAGE_VIEW) {
 		activate_tree(NULL, source, &type);
 		obs_source_enum_active_tree(source, activate_tree, &type);
 	}
@@ -1381,7 +1387,7 @@ void obs_source_deactivate(obs_source_t *source, enum view_type type)
 		obs_source_enum_active_tree(source, hide_tree, NULL);
 	}
 
-	if (type == MAIN_VIEW || type == STUDIO_PREVIEW) {
+	if (type == MAIN_VIEW || type == STUDIO_PREVIEW || type == BACKSTAGE_VIEW) {
 		if (os_atomic_load_long(&source->activate_refs) > 0) {
 			deactivate_tree(NULL, source, &type);
 			obs_source_enum_active_tree(source, deactivate_tree, &type);
@@ -1763,7 +1769,7 @@ static inline bool source_muted(obs_source_t *source, uint64_t os_time)
 	bool push_to_mute_active = source->user_push_to_mute_pressed || os_time < source->push_to_mute_stop_time;
 	bool push_to_talk_active = source->user_push_to_talk_pressed || os_time < source->push_to_talk_stop_time;
 
-	return os_atomic_load_bool(&source->on_backstage) || !source->enabled || source->user_muted ||
+	return source_is_backstage_media(source) || !os_atomic_load_bool(&source->enabled) || source->user_muted ||
 	       (source->push_to_mute_enabled && push_to_mute_active) ||
 	       (source->push_to_talk_enabled && !push_to_talk_active);
 }
@@ -4949,19 +4955,44 @@ static void check_descendant(obs_source_t *parent, obs_source_t *child, void *pa
 
 static enum view_type child_view_type(const obs_source_t *parent, long index)
 {
-	if (index < os_atomic_load_long(&parent->studio_preview_refs))
+	long previews = os_atomic_load_long(&parent->studio_preview_refs);
+	if (index < previews)
 		return STUDIO_PREVIEW;
-	return index < os_atomic_load_long(&parent->activate_refs) ? MAIN_VIEW : AUX_VIEW;
+	if (index - previews < os_atomic_load_long(&parent->program_refs))
+		return MAIN_VIEW;
+	return index < os_atomic_load_long(&parent->activate_refs) ? BACKSTAGE_VIEW : AUX_VIEW;
 }
 
-bool obs_source_add_active_child(obs_source_t *parent, obs_source_t *child)
+static void update_backstage_mute(obs_source_t *parent, obs_source_t *child, void *param)
+{
+	UNUSED_PARAMETER(parent);
+	/* Each muted parent contributes once, even when it is itself shared by multiple previews. */
+	bool mute = *(bool *)param;
+	long refs = mute ? os_atomic_inc_long(&child->backstage_mute_refs)
+			 : os_atomic_dec_long(&child->backstage_mute_refs);
+	if (refs == (mute ? 1 : 0))
+		obs_source_enum_active_sources(child, update_backstage_mute, param);
+}
+
+static void set_scene_backstage_mute(void *param, obs_scene_t *scene)
+{
+	obs_source_t *source = obs_scene_get_source(scene);
+	bool mute = *(bool *)param;
+	if (source->on_backstage != mute) {
+		source->on_backstage = mute;
+		update_backstage_mute(NULL, source, param);
+	}
+}
+
+void obs_source_set_backstage_mute(obs_source_t *source, bool mute)
+{
+	obs_scene_atomic_update(obs_scene_from_source(source), set_scene_backstage_mute, &mute);
+}
+
+bool obs_source_can_add_active_child(obs_source_t *parent, obs_source_t *child)
 {
 	struct descendant_info info = {false, parent};
 
-	if (!obs_ptr_valid(parent, "obs_source_add_active_child"))
-		return false;
-	if (!obs_ptr_valid(child, "obs_source_add_active_child"))
-		return false;
 	if (parent == child) {
 		blog(LOG_WARNING, "obs_source_add_active_child: "
 				  "parent == child");
@@ -4969,12 +5000,28 @@ bool obs_source_add_active_child(obs_source_t *parent, obs_source_t *child)
 	}
 
 	obs_source_enum_full_tree(child, check_descendant, &info);
-	if (info.exists)
-		return false;
+	return !info.exists;
+}
 
+void obs_source_activate_child(obs_source_t *parent, obs_source_t *child)
+{
+	bool mute = os_atomic_load_long(&parent->backstage_mute_refs) > 0;
+	if (mute)
+		update_backstage_mute(parent, child, &mute);
 	for (int i = 0; i < parent->show_refs; i++)
 		obs_source_activate(child, child_view_type(parent, i));
+}
 
+bool obs_source_add_active_child(obs_source_t *parent, obs_source_t *child)
+{
+	if (!obs_ptr_valid(parent, "obs_source_add_active_child"))
+		return false;
+	if (!obs_ptr_valid(child, "obs_source_add_active_child"))
+		return false;
+	if (!obs_source_can_add_active_child(parent, child))
+		return false;
+
+	obs_source_activate_child(parent, child);
 	return true;
 }
 
@@ -4987,6 +5034,10 @@ void obs_source_remove_active_child(obs_source_t *parent, obs_source_t *child)
 
 	for (int i = 0; i < parent->show_refs; i++)
 		obs_source_deactivate(child, child_view_type(parent, i));
+	if (os_atomic_load_long(&parent->backstage_mute_refs) > 0) {
+		bool mute = false;
+		update_backstage_mute(parent, child, &mute);
+	}
 }
 
 void obs_source_save(obs_source_t *source)
@@ -5185,7 +5236,7 @@ void obs_source_inc_showing(obs_source_t *source)
 void obs_source_inc_active(obs_source_t *source)
 {
 	if (obs_source_valid(source, "obs_source_inc_active"))
-		obs_source_activate(source, MAIN_VIEW);
+		obs_source_activate(source, BACKSTAGE_VIEW);
 }
 
 void obs_source_dec_showing(obs_source_t *source)
@@ -5197,7 +5248,7 @@ void obs_source_dec_showing(obs_source_t *source)
 void obs_source_dec_active(obs_source_t *source)
 {
 	if (obs_source_valid(source, "obs_source_dec_active"))
-		obs_source_deactivate(source, MAIN_VIEW);
+		obs_source_deactivate(source, BACKSTAGE_VIEW);
 }
 
 void obs_source_enum_filters(obs_source_t *source, obs_source_enum_proc_t callback, void *param)
@@ -5258,7 +5309,7 @@ size_t obs_source_filter_count(const obs_source_t *source)
 
 bool obs_source_enabled(const obs_source_t *source)
 {
-	return obs_source_valid(source, "obs_source_enabled") ? source->enabled : false;
+	return obs_source_valid(source, "obs_source_enabled") && os_atomic_load_bool(&source->enabled);
 }
 
 void obs_source_set_enabled(obs_source_t *source, bool enabled)
@@ -5269,7 +5320,7 @@ void obs_source_set_enabled(obs_source_t *source, bool enabled)
 	if (!obs_source_valid(source, "obs_source_set_enabled"))
 		return;
 
-	source->enabled = enabled;
+	os_atomic_store_bool(&source->enabled, enabled);
 
 	calldata_init_fixed(&data, stack, sizeof(stack));
 	calldata_set_ptr(&data, "source", source);
@@ -5457,7 +5508,8 @@ static float get_source_volume(obs_source_t *source, uint64_t os_time)
 	bool push_to_mute_active = source->push_to_mute_pressed || os_time < source->push_to_mute_stop_time;
 	bool push_to_talk_active = source->push_to_talk_pressed || os_time < source->push_to_talk_stop_time;
 
-	bool muted = !source->enabled || source->muted || (source->push_to_mute_enabled && push_to_mute_active) ||
+	bool muted = !os_atomic_load_bool(&source->enabled) || source->muted ||
+		     (source->push_to_mute_enabled && push_to_mute_active) ||
 		     (source->push_to_talk_enabled && !push_to_talk_active);
 
 	if (muted || close_float(source->volume, 0.0f, 0.0001f))

@@ -293,12 +293,30 @@ TEST_CASE("Monitoring silences backstage media but still plays muted sources", "
 		CHECK(playback.monitored == (audible ? 480 : 0));
 	};
 	check_playback(false, true);
+	obs_source_set_enabled(media.get(), false);
+	check_playback(true, false);
+	obs_source_set_enabled(media.get(), true);
+	check_playback(false, true);
 	obs_source_set_muted(media.get(), true);
 	check_playback(true, true);
 	obs_activate_videos_on_backstage(preview);
 	check_playback(true, false);
 	obs_source_set_muted(media.get(), false);
 	check_playback(true, false);
+
+	Scene other(obs_scene_create_private("another preview"), obs_scene_release);
+	REQUIRE(other);
+	auto *other_source = obs_scene_get_source(other.get());
+	obs_activate_videos_on_backstage(other_source);
+	REQUIRE(obs_scene_add(other.get(), media.get()));
+	obs_source_inc_active(other_source);
+	obs_deactivate_videos_on_backstage(preview);
+	check_playback(true, false);
+	obs_deactivate_videos_on_backstage(other_source);
+	check_playback(false, true);
+	obs_source_dec_active(other_source);
+
+	obs_activate_videos_on_backstage(preview);
 	Source removed(obs_source_create_private("ffmpeg_source", "removed during preview", nullptr),
 		       obs_source_release);
 	REQUIRE(removed);

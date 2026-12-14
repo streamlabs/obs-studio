@@ -2481,32 +2481,19 @@ video_t *obs_get_video(void)
 	return obs->data.main_canvas->mix->video;
 }
 
-static bool handle_videos_callback(obs_scene_t *scene, obs_sceneitem_t *item, void *data)
+static bool restart_backstage_media(obs_scene_t *scene, obs_sceneitem_t *item, void *data)
 {
-	bool backstage = (bool)data;
+	UNUSED_PARAMETER(scene);
+	UNUSED_PARAMETER(data);
 
 	obs_source_t *source = obs_sceneitem_get_source(item);
-	if (!source) {
+	if (!source || strcmp(obs_source_get_id(source), "ffmpeg_source") != 0)
 		return true;
-	}
 
-	const char *source_id = obs_source_get_id(source);
-	if (strcmp(source_id, "ffmpeg_source") != 0) {
-		return true;
-	}
-
-	if (backstage && os_atomic_load_long(&source->activate_refs) > 0 &&
-	    !os_atomic_load_long(&obs_scene_get_source(scene)->activate_refs))
-		return true;
-	os_atomic_store_bool(&source->on_backstage, backstage);
-	if (!backstage) {
-		obs_data_t *settings = obs_source_get_settings(source);
-		const bool restart_on_activate = obs_data_get_bool(settings, "restart_on_activate");
-		if (restart_on_activate) {
-			obs_source_media_restart(source);
-		}
-		obs_data_release(settings);
-	}
+	obs_data_t *settings = obs_source_get_settings(source);
+	if (obs_data_get_bool(settings, "restart_on_activate"))
+		obs_source_media_restart(source);
+	obs_data_release(settings);
 
 	return true;
 }
@@ -2528,15 +2515,18 @@ void obs_activate_scene_on_backstage(obs_source_t *source)
 
 	source = obs_source_get_ref(source);
 	if (source) {
-		obs_source_activate(source, MAIN_VIEW);
+		obs_source_activate(source, BACKSTAGE_VIEW);
 	}
 }
 
-static void clear_backstage_source(obs_source_t *parent, obs_source_t *child, void *data)
+static void release_promoted_scene(obs_source_t *parent, obs_source_t *child, void *data)
 {
 	UNUSED_PARAMETER(parent);
 	UNUSED_PARAMETER(data);
-	os_atomic_store_bool(&child->on_backstage, false);
+	/* Desktop puts the preview scene on program before closing Studio Mode. */
+	if (child->info.type == OBS_SOURCE_TYPE_SCENE && os_atomic_load_long(&child->program_refs) &&
+	    !os_atomic_load_long(&child->studio_preview_refs))
+		obs_source_set_backstage_mute(child, false);
 }
 
 void obs_activate_videos_on_backstage(obs_source_t *source)
@@ -2547,9 +2537,7 @@ void obs_activate_videos_on_backstage(obs_source_t *source)
 	if (obs_source_get_type(source) == OBS_SOURCE_TYPE_TRANSITION) {
 		obs_source_activate(source, STUDIO_PREVIEW);
 	} else if (obs_source_get_type(source) == OBS_SOURCE_TYPE_SCENE) {
-		os_atomic_store_bool(&source->on_backstage, true);
-		obs_scene_t *scene = obs_scene_from_source(source);
-		obs_scene_enum_items(scene, handle_videos_callback, (void *)1);
+		obs_source_set_backstage_mute(source, true);
 	}
 }
 
@@ -2567,7 +2555,7 @@ void obs_deactivate_scene_on_backstage(obs_source_t *source)
 		return;
 	}
 
-	obs_source_deactivate(source, MAIN_VIEW);
+	obs_source_deactivate(source, BACKSTAGE_VIEW);
 	obs_source_release(source);
 }
 
@@ -2581,12 +2569,10 @@ void obs_deactivate_videos_on_backstage(obs_source_t *source)
 			return;
 		obs_source_deactivate(source, STUDIO_PREVIEW);
 		if (!os_atomic_load_long(&source->studio_preview_refs))
-			obs_source_enum_full_tree(source, clear_backstage_source, NULL);
-
+			obs_source_enum_active_sources(source, release_promoted_scene, NULL);
 	} else if (obs_source_get_type(source) == OBS_SOURCE_TYPE_SCENE) {
-		os_atomic_store_bool(&source->on_backstage, false);
-		obs_scene_t *scene = obs_scene_from_source(source);
-		obs_scene_enum_items(scene, handle_videos_callback, (void *)0);
+		obs_source_set_backstage_mute(source, false);
+		obs_scene_enum_items(obs_scene_from_source(source), restart_backstage_media, NULL);
 	}
 }
 

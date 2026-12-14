@@ -651,6 +651,89 @@ TEST_CASE("Studio Mode monitors a shared Media Source only while live", "[core][
 	obs_source_dec_active(transition);
 }
 
+TEST_CASE("Studio Mode distinguishes live media from projector and virtual camera activations",
+	  "[core][audio][monitoring][graphics]")
+{
+	AudioRoutingFixture fixture;
+	auto media = pcm_input_type("ffmpeg_source");
+	obs_register_source(&media);
+	Source source(obs_source_create_private("ffmpeg_source", "preview media", nullptr), obs_source_release);
+	REQUIRE(source);
+	auto *preview = fixture.scene("preview");
+	auto *scene = obs_scene_get_source(preview);
+	fixture.transition.reset(obs_source_create_private(kTransitionId, "studio preview", nullptr));
+	REQUIRE(fixture.transition);
+	auto *transition = fixture.transition.get();
+
+	SECTION("Stopping the preview transition preserves the scene's separate backstage mute")
+	{
+		fixture.add(preview, source.get(), fixture.canvases[0]);
+		obs_activate_scene_on_backstage(scene);
+		CHECK(test_source_active_for_monitoring(source.get()));
+		obs_activate_videos_on_backstage(scene);
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		obs_transition_set(transition, scene);
+		obs_activate_videos_on_backstage(transition);
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		obs_deactivate_videos_on_backstage(transition);
+		CHECK(obs_source_active(source.get()));
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		obs_deactivate_videos_on_backstage(scene);
+		CHECK(test_source_active_for_monitoring(source.get()));
+		obs_deactivate_scene_on_backstage(scene);
+		CHECK_FALSE(obs_source_active(source.get()));
+	}
+
+	SECTION("A projected preview loses monitoring as soon as its shared media leaves program")
+	{
+		auto *live = fixture.scene("live");
+		fixture.add(live, source.get(), fixture.canvases[0]);
+		fixture.publish(live);
+		obs_activate_scene_on_backstage(scene);
+		Source projector(scene, obs_deactivate_scene_on_backstage);
+		obs_activate_videos_on_backstage(scene);
+		fixture.add(preview, source.get(), fixture.canvases[0]);
+		CHECK(test_source_active_for_monitoring(source.get()));
+		obs_set_output_source(0, nullptr);
+		CHECK(obs_source_active(source.get()));
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+
+		fixture.publish(live);
+		obs_transition_set(transition, scene);
+		obs_activate_videos_on_backstage(transition);
+		obs_source_inc_showing(scene);
+		CHECK(test_source_active_for_monitoring(source.get()));
+		obs_set_output_source(0, nullptr);
+		CHECK(obs_source_active(source.get()));
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		projector.reset();
+		obs_source_dec_showing(scene);
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		fixture.publish(preview);
+		CHECK(test_source_active_for_monitoring(source.get()));
+		obs_deactivate_videos_on_backstage(transition);
+		CHECK(test_source_active_for_monitoring(source.get()));
+		obs_activate_scene_on_backstage(scene);
+		obs_set_output_source(0, nullptr);
+		CHECK(test_source_active_for_monitoring(source.get()));
+		obs_deactivate_scene_on_backstage(scene);
+	}
+
+	SECTION("Opening a projector or virtual camera does not make preview media live")
+	{
+		fixture.add(preview, source.get(), fixture.canvases[0]);
+		obs_transition_set(transition, scene);
+		obs_activate_videos_on_backstage(transition);
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		obs_activate_scene_on_backstage(scene);
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		obs_deactivate_scene_on_backstage(scene);
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		obs_deactivate_videos_on_backstage(transition);
+		CHECK_FALSE(obs_source_active(source.get()));
+	}
+}
+
 TEST_CASE("Monitoring shortcuts preserve program audio on the assigned track",
 	  "[core][audio][monitoring][routing][graphics]")
 {
