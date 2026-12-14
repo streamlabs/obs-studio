@@ -706,6 +706,10 @@ bool obs_load_core_modules_from_paths(const char *binary_path, const char *data_
 		dstr_copy(&data, data_path);
 		dstr_replace(&binary, "%module%", obs_core_modules[i]);
 		dstr_replace(&data, "%module%", obs_core_modules[i]);
+#ifdef _WIN32
+		dstr_replace(&binary, "\\", "/");
+		dstr_replace(&data, "\\", "/");
+#endif
 		struct obs_runtime_module_info info = {.path_info = {.binary = binary.array, .data = data.array},
 						       .type = OBS_MODULE_TYPE_CORE};
 		find_core_module(&info, load_all_callback, &failure);

@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <obs.h>
 #include <util/bmem.h>
@@ -76,6 +77,9 @@ TEST_CASE("Host core module paths preserve missing-module diagnostics and retrya
 #ifdef _WIN32
 TEST_CASE("Missing core modules fail with diagnostics and remain retryable", "[core][modules]")
 {
+	const bool hostPaths = GENERATE(false, true);
+	CAPTURE(hostPaths);
+
 	struct TemporaryWorkingDirectory {
 		std::filesystem::path previous = std::filesystem::current_path();
 		std::filesystem::path root =
@@ -101,16 +105,32 @@ TEST_CASE("Missing core modules fail with diagnostics and remain retryable", "[c
 #endif
 	ObsShutdownGuard shutdown;
 	REQUIRE(obs_startup("en-US", nullptr, nullptr));
+	const auto binary = (directory.root / "core/%module%/%module%").make_preferred().u8string();
+	const auto data = (directory.root / "core/%module%/data").make_preferred().u8string();
+	if (hostPaths) {
+		obs_add_safe_module("obs-transitions");
+	}
 	long allocations = 0;
 	for (int attempt = 0; attempt < 2; ++attempt) {
 		ModuleFailures failures;
-		CHECK_FALSE(obs_load_core_modules2(&failures.info));
+		if (hostPaths) {
+			CHECK_FALSE(obs_load_core_modules_from_paths(binary.c_str(), data.c_str(), &failures.info));
+		} else {
+			CHECK_FALSE(obs_load_core_modules2(&failures.info));
+		}
 		REQUIRE(failures.info.count > 1);
 		REQUIRE(failures.info.failures);
 		CHECK(std::string(failures.info.failures[0].code) == "MODULE_MISSING");
-		CHECK_FALSE(std::string(failures.info.failures[0].module).empty());
+		const std::string missing = failures.info.failures[0].module;
+		CAPTURE(missing);
+		CHECK_FALSE(missing.empty());
+		CHECK(missing.find_first_of("/\\") == std::string::npos);
 #ifdef OBS_TEST_TRANSITIONS_MODULE
-		REQUIRE(obs_get_module("obs-transitions"));
+		auto *module = obs_get_module("obs-transitions");
+		REQUIRE(module);
+		CHECK(std::string(obs_get_module_file_name(module)) == "obs-transitions.dll");
+		CHECK(std::string(obs_get_module_data_path(module)) ==
+		      (plugin.parent_path() / "data").generic_u8string());
 #endif
 		if (attempt == 0) {
 			allocations = bnum_allocs();
