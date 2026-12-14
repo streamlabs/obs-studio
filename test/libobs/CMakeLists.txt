@@ -25,6 +25,7 @@ add_executable(
   test-color-grade-lut.cpp
   test-filter-effects.cpp
   test-util.cpp
+  test-recording-split.cpp
   test-process-pipe.cpp
   test-deque.cpp
   test-dstr.cpp

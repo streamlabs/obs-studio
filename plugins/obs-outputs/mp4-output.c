@@ -376,33 +376,6 @@ static inline bool should_split(struct mp4_output *out, struct encoder_packet *p
 	return false;
 }
 
-static void find_best_filename(struct dstr *path, bool space)
-{
-	int num = 2;
-
-	if (!os_file_exists(path->array))
-		return;
-
-	const char *ext = strrchr(path->array, '.');
-	if (!ext)
-		return;
-
-	size_t extstart = ext - path->array;
-	struct dstr testpath;
-	dstr_init_copy_dstr(&testpath, path);
-	for (;;) {
-		dstr_resize(&testpath, extstart);
-		dstr_catf(&testpath, space ? " (%d)" : "_%d", num++);
-		dstr_cat(&testpath, ext);
-
-		if (!os_file_exists(testpath.array)) {
-			dstr_free(path);
-			dstr_init_move(path, &testpath);
-			break;
-		}
-	}
-}
-
 static void generate_filename(struct mp4_output *out, struct dstr *dst, bool splitting)
 {
 	obs_data_t *settings = obs_output_get_settings(out->output);
@@ -428,9 +401,10 @@ static void generate_filename(struct mp4_output *out, struct dstr *dst, bool spl
 		*slash = '/';
 	}
 
-	bool needs_unique_path = splitting ? !resolve_split_filename(out->output, dst, false) : !out->allow_overwrite;
-	if (needs_unique_path)
-		find_best_filename(dst, space);
+	if (splitting)
+		select_split_filename(obs_output_get_signal_handler(out->output), dst, space);
+	else if (!out->allow_overwrite)
+		find_available_recording_filename(dst, space);
 
 	bfree(filename);
 	obs_data_release(settings);

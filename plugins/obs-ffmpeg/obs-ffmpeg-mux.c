@@ -386,7 +386,6 @@ static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_da
 		stream->max_time = obs_data_get_int(settings, "max_time_sec") * 1000000LL;
 		stream->max_size = obs_data_get_int(settings, "max_size_mb") * (1024 * 1024);
 		stream->split_file = obs_data_get_bool(settings, "split_file");
-		stream->allow_overwrite = obs_data_get_bool(settings, "allow_overwrite");
 		stream->cur_size = 0;
 		stream->sent_headers = false;
 	}
@@ -517,33 +516,6 @@ static void signal_failure(struct ffmpeg_muxer *stream)
 	os_atomic_set_bool(&stream->capturing, false);
 }
 
-static void find_best_filename(struct dstr *path, bool space)
-{
-	int num = 2;
-
-	if (!os_file_exists(path->array))
-		return;
-
-	const char *ext = strrchr(path->array, '.');
-	if (!ext)
-		return;
-
-	size_t extstart = ext - path->array;
-	struct dstr testpath;
-	dstr_init_copy_dstr(&testpath, path);
-	for (;;) {
-		dstr_resize(&testpath, extstart);
-		dstr_catf(&testpath, space ? " (%d)" : "_%d", num++);
-		dstr_cat(&testpath, ext);
-
-		if (!os_file_exists(testpath.array)) {
-			dstr_free(path);
-			dstr_init_move(path, &testpath);
-			break;
-		}
-	}
-}
-
 static void generate_filename(struct ffmpeg_muxer *stream, struct dstr *dst, bool splitting)
 {
 	obs_data_t *settings = obs_output_get_settings(stream->output);
@@ -569,9 +541,8 @@ static void generate_filename(struct ffmpeg_muxer *stream, struct dstr *dst, boo
 		*slash = '/';
 	}
 
-	if (splitting && !resolve_split_filename(stream->output, dst, stream->allow_overwrite) &&
-	    !stream->allow_overwrite)
-		find_best_filename(dst, space);
+	if (splitting)
+		select_split_filename(obs_output_get_signal_handler(stream->output), dst, space);
 
 	bfree(filename);
 	obs_data_release(settings);
