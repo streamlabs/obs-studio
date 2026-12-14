@@ -34,7 +34,7 @@ extern "C" {
  * as early as possible, before any plugin is loaded. */
 EXPORT void install_dll_blocklist_hook(void);
 
-/* Writes a warning to the log for every blocklisted DLL that was refused. */
+/* Logs refused DLLs and a separate count of unresolved image filenames. */
 EXPORT void log_blocked_dlls(void);
 
 #ifdef __cplusplus

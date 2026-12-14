@@ -1,9 +1,10 @@
+#include "../../frontend/utility/win-dll-blocklist-lookup.h"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <util/base.h>
 #include <util/windows/dll-blocklist.h>
 
-#include <windows.h>
 #include <util/windows/WinHandle.hpp>
 
 #include <array>
@@ -16,6 +17,41 @@
 namespace fs = std::filesystem;
 
 namespace {
+struct FilenameQuery {
+	NTSTATUS first = STATUS_SUCCESS;
+	NTSTATUS retry = STATUS_SUCCESS;
+	unsigned calls = 0;
+	void (*alter)(UNICODE_STRING &, SIZE_T &) = nullptr;
+
+	static NTSTATUS STDMETHODCALLTYPE query(HANDLE, PVOID base, MAPPED_FILENAME_INFO_CLASS, PVOID buffer,
+						SIZE_T capacity, PSIZE_T bytes)
+	{
+		auto &self = *static_cast<FilenameQuery *>(base);
+		const auto status = ++self.calls == 1 ? self.first : self.retry;
+		if (status < 0) {
+			return status;
+		}
+
+		auto *name = static_cast<UNICODE_STRING *>(buffer);
+		*bytes = sizeof(*name) + sizeof(wchar_t);
+		if (*bytes > capacity) {
+			return STATUS_BUFFER_TOO_SMALL;
+		}
+		name->Buffer = reinterpret_cast<wchar_t *>(name + 1);
+		*name->Buffer = L'x';
+		name->Length = name->MaximumLength = sizeof(wchar_t);
+		if (self.alter) {
+			self.alter(*name, *bytes);
+		}
+		return status;
+	}
+};
+
+LPVOID WINAPI failAllocation(LPVOID, SIZE_T, DWORD, DWORD)
+{
+	return nullptr;
+}
+
 std::string blockedLog()
 {
 	log_handler_t previous;
@@ -34,6 +70,79 @@ std::string blockedLog()
 	return log;
 }
 } // namespace
+
+TEST_CASE("Windows DLL blocklist allows unresolved filenames and counts each failure once", "[windows][modules]")
+{
+	FilenameQuery query;
+	dll_blocklist_lookup lookup{FilenameQuery::query, VirtualAlloc,
+				    [](const wchar_t *, size_t, uint32_t) { return true; }, 0};
+	unsigned expectedCalls = 1;
+
+	SECTION("Initial query fails")
+	{
+		query.first = STATUS_UNSUCCESSFUL;
+	}
+	SECTION("Long path allocation fails")
+	{
+		query.first = STATUS_BUFFER_OVERFLOW;
+		lookup.allocate = failAllocation;
+	}
+	SECTION("Long path retry fails")
+	{
+		query.first = STATUS_BUFFER_TOO_SMALL;
+		query.retry = STATUS_UNSUCCESSFUL;
+		expectedCalls = 2;
+	}
+	SECTION("Long path retry returns a truncated name")
+	{
+		query.first = STATUS_INFO_LENGTH_MISMATCH;
+		query.alter = [](UNICODE_STRING &, SIZE_T &bytes) {
+			--bytes;
+		};
+		expectedCalls = 2;
+	}
+	SECTION("Missing filename buffer")
+	{
+		query.alter = [](UNICODE_STRING &name, SIZE_T &) {
+			name.Buffer = nullptr;
+		};
+	}
+	SECTION("Empty filename")
+	{
+		query.alter = [](UNICODE_STRING &name, SIZE_T &) {
+			name.Length = 0;
+		};
+	}
+	SECTION("Incomplete character")
+	{
+		query.alter = [](UNICODE_STRING &name, SIZE_T &) {
+			--name.Length;
+		};
+	}
+	SECTION("Length exceeds the declared buffer")
+	{
+		query.alter = [](UNICODE_STRING &name, SIZE_T &) {
+			name.MaximumLength = 0;
+		};
+	}
+	SECTION("Reported size exceeds the supplied buffer")
+	{
+		query.alter = [](UNICODE_STRING &, SIZE_T &bytes) {
+			bytes = SIZE_MAX;
+		};
+	}
+
+	CHECK_FALSE(is_mapped_image_blocked(&lookup, nullptr, &query, 0));
+	CHECK(query.calls == expectedCalls);
+	CHECK(lookup.failures == 1);
+
+	FilenameQuery next;
+	next.first = STATUS_BUFFER_OVERFLOW;
+	lookup.allocate = VirtualAlloc;
+	CHECK(is_mapped_image_blocked(&lookup, nullptr, &next, 0));
+	CHECK(next.calls == 2);
+	CHECK(lookup.failures == 1);
+}
 
 TEST_CASE("Windows DLL blocklist checks complete paths, releases rejected images and counts concurrent attempts",
 	  "[windows][modules]")

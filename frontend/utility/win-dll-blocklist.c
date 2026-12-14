@@ -15,13 +15,7 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 ******************************************************************************/
 
-#define WIN32_NO_STATUS
-#include <Windows.h>
-#undef WIN32_NO_STATUS
-#include <ntstatus.h>
-#include <winternl.h>
-#include <stdint.h>
-#include <stdbool.h>
+#include "win-dll-blocklist-lookup.h"
 #include <inttypes.h>
 #include "detours.h"
 #include "obs.h"
@@ -46,14 +40,10 @@ typedef NTSTATUS(STDMETHODCALLTYPE *fn_NtMapViewOfSection)(HANDLE, HANDLE, PVOID
 typedef NTSTATUS(STDMETHODCALLTYPE *fn_NtUnmapViewOfSection)(HANDLE, PVOID);
 
 typedef NTSTATUS(STDMETHODCALLTYPE *fn_NtQuerySection)(HANDLE, SECTION_INFORMATION_CLASS, PVOID, SIZE_T, PSIZE_T);
-typedef enum { MemoryMappedFilenameInformation = 2 } MAPPED_FILENAME_INFO_CLASS;
-typedef NTSTATUS(STDMETHODCALLTYPE *fn_NtQueryVirtualMemory)(HANDLE, PVOID, MAPPED_FILENAME_INFO_CLASS, PVOID, SIZE_T,
-							     PSIZE_T);
 
 static fn_NtMapViewOfSection ntMap;
 static fn_NtUnmapViewOfSection ntUnmap;
 static fn_NtQuerySection ntQuery;
-static fn_NtQueryVirtualMemory ntQueryMemory;
 
 // Method of matching timestamp of DLL in PE header
 typedef enum {
@@ -235,35 +225,10 @@ static bool is_module_blocked(const wchar_t *dll, size_t len, uint32_t timestamp
 	return first_allowed != NULL;
 }
 
-static bool is_mapped_image_blocked(HANDLE process, void *base, uint32_t timestamp)
-{
-	struct {
-		UNICODE_STRING name;
-		wchar_t path[MAX_PATH];
-	} local;
-	UNICODE_STRING *name = &local.name;
-	SIZE_T capacity = sizeof(local), bytes = 0;
-	NTSTATUS status = ntQueryMemory(process, base, MemoryMappedFilenameInformation, name, capacity, &bytes);
-	if (status == STATUS_BUFFER_OVERFLOW || status == STATUS_BUFFER_TOO_SMALL ||
-	    status == STATUS_INFO_LENGTH_MISMATCH) {
-		// K32GetMappedFileNameW can truncate internally. Query the counted NT path without using the loader heap.
-		capacity = sizeof(*name) + (UNICODE_STRING_MAX_CHARS + 1) * sizeof(wchar_t);
-		name = VirtualAlloc(NULL, capacity, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-		if (!name)
-			return true;
-		status = ntQueryMemory(process, base, MemoryMappedFilenameInformation, name, capacity, &bytes);
-	} else if (status < 0) {
-		return false;
-	}
-
-	bool blocked = true;
-	if (status >= 0 && bytes >= sizeof(*name) && bytes <= capacity && name->Buffer == (wchar_t *)(name + 1) &&
-	    name->Length % sizeof(wchar_t) == 0 && name->Length <= bytes - sizeof(*name))
-		blocked = is_module_blocked(name->Buffer, name->Length / sizeof(wchar_t), timestamp);
-	if (name != &local.name)
-		VirtualFree(name, 0, MEM_RELEASE);
-	return blocked;
-}
+static struct dll_blocklist_lookup filename_lookup = {
+	.allocate = VirtualAlloc,
+	.matches = is_module_blocked,
+};
 
 static NTSTATUS NtMapViewOfSection_hook(HANDLE SectionHandle, HANDLE ProcessHandle, PVOID *BaseAddress,
 					ULONG_PTR ZeroBits, SIZE_T CommitSize, PLARGE_INTEGER SectionOffset,
@@ -314,7 +279,7 @@ static NTSTATUS NtMapViewOfSection_hook(HANDLE SectionHandle, HANDLE ProcessHand
 		return ret;
 	}
 
-	if (!is_mapped_image_blocked(ProcessHandle, *BaseAddress, timestamp))
+	if (!is_mapped_image_blocked(&filename_lookup, ProcessHandle, *BaseAddress, timestamp))
 		return ret;
 
 	ret = ntUnmap(ProcessHandle, *BaseAddress);
@@ -343,8 +308,8 @@ void install_dll_blocklist_hook(void)
 	if (!ntQuery)
 		return;
 
-	ntQueryMemory = (fn_NtQueryVirtualMemory)GetProcAddress(nt, "NtQueryVirtualMemory");
-	if (!ntQueryMemory)
+	filename_lookup.query = (fn_NtQueryVirtualMemory)GetProcAddress(nt, "NtQueryVirtualMemory");
+	if (!filename_lookup.query)
 		return;
 
 	// Pre-compute length of all DLL names for exact matching
@@ -370,5 +335,11 @@ void log_blocked_dlls(void)
 			blog(LOG_WARNING, "Blocked loading of '%S' %" PRIu64 " time%S.", b->name, count,
 			     count == 1 ? L"" : L"s");
 		}
+	}
+
+	const uint64_t failures = (uint64_t)InterlockedCompareExchange64(&filename_lookup.failures, 0, 0);
+	if (failures) {
+		blog(LOG_WARNING, "DLL blocklist could not resolve %" PRIu64 " mapped image filename%s.", failures,
+		     failures == 1 ? "" : "s");
 	}
 }
