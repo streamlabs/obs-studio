@@ -2654,6 +2654,7 @@ static obs_sceneitem_t *obs_scene_add_internal(obs_scene_t *scene, obs_source_t 
 		goto release_source_and_fail;
 	}
 
+	bool already_active = os_atomic_load_long(&source->activate_refs) != 0;
 	if (!obs_source_add_active_child(scene->source, source)) {
 		blog(LOG_WARNING, "Failed to add source to scene due to "
 				  "infinite source recursion");
@@ -2695,6 +2696,10 @@ static obs_sceneitem_t *obs_scene_add_internal(obs_scene_t *scene, obs_source_t 
 	}
 
 	full_lock(scene);
+
+	if (os_atomic_load_bool(&scene->source->on_backstage) && !already_active &&
+	    strcmp(source->info.id, "ffmpeg_source") == 0)
+		os_atomic_store_bool(&source->on_backstage, true);
 
 	if (insert_after) {
 		obs_sceneitem_t *next = insert_after->next;
@@ -2738,25 +2743,6 @@ obs_sceneitem_t *obs_scene_add(obs_scene_t *scene, obs_source_t *source)
 
 	if (!item)
 		return NULL;
-
-	if (scene->source->on_backstage) {
-		source->on_backstage = scene->source->on_backstage;
-		obs_source_t *output_source = obs_get_output_source(0);
-		if (obs_source_get_type(output_source) ==
-		    OBS_SOURCE_TYPE_TRANSITION) {
-			obs_source_t *old = output_source;
-			output_source =
-				obs_transition_get_active_source(output_source);
-			obs_source_release(old);
-		}
-
-		if (scene->source != output_source) {
-			source->on_backstage = scene->source->on_backstage;
-		}
-
-		source->on_backstage = scene->source->on_backstage;
-		obs_source_release(output_source);
-	}
 
 	calldata_init_fixed(&params, stack, sizeof(stack));
 	calldata_set_ptr(&params, "scene", scene);
@@ -2814,6 +2800,14 @@ static void obs_sceneitem_remove_internal(obs_sceneitem_t *item)
 	set_visibility(item, false);
 
 	detach_sceneitem(item);
+	if (os_atomic_load_bool(&parent->source->on_backstage) && os_atomic_load_bool(&item->source->on_backstage) &&
+	    strcmp(item->source->info.id, "ffmpeg_source") == 0) {
+		struct obs_scene_item *other = parent->first_item;
+		while (other && other->source != item->source)
+			other = other->next;
+		if (!other)
+			os_atomic_store_bool(&item->source->on_backstage, false);
+	}
 	signal_item_remove(parent, item);
 
 	obs_sceneitem_set_transition(item, true, NULL);

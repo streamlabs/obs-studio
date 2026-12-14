@@ -20,6 +20,7 @@ add_executable(
   test-capture-status.cpp
   test-audio-config.cpp
   test-audio-routing.cpp
+  audio-monitor-test.c
   test-wasapi-buffer.cpp
   test-color-grade-lut.cpp
   test-filter-effects.cpp
@@ -43,6 +44,10 @@ add_executable(
   ../../plugins/obs-filters/color-grade-lut.c
 )
 add_dependencies(tests libobs_unit_tests)
+set_source_files_properties(
+  audio-monitor-test.c
+  PROPERTIES INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:OBS::caption,INTERFACE_INCLUDE_DIRECTORIES>;${Uthash_INCLUDE_DIR}"
+)
 add_library(obs-test-failure MODULE module-load-failure.c)
 target_link_libraries(obs-test-failure PRIVATE OBS::libobs)
 set_target_properties(

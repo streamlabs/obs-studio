@@ -13,6 +13,8 @@
 #include <thread>
 #include <vector>
 
+extern "C" bool test_source_active_for_monitoring(const obs_source_t *source);
+
 namespace {
 
 using namespace std::chrono_literals;
@@ -43,10 +45,10 @@ struct ObsShutdownGuard {
 
 using Source = std::unique_ptr<obs_source_t, decltype(&obs_source_release)>;
 
-void register_audio_source()
+void register_audio_source(const char *id = "audio-config-test-input")
 {
 	obs_source_info info{};
-	info.id = "audio-config-test-input";
+	info.id = id;
 	info.type = OBS_SOURCE_TYPE_INPUT;
 	info.output_flags = OBS_SOURCE_AUDIO;
 	info.get_name = [](void *) {
@@ -250,6 +252,74 @@ TEST_CASE("Audio configuration follows source resets and recovers after output i
 	submit_audio(source.get(), 48000);
 	REQUIRE(capture.calls == before + 1);
 	capture.check(480, 0.375f, 0.375f);
+}
+
+TEST_CASE("Monitoring silences backstage media but still plays muted sources", "[core][audio][monitoring]")
+{
+	ObsShutdownGuard shutdown;
+	REQUIRE(obs_startup("en-US", nullptr, nullptr));
+	const obs_audio_info info{48000, SPEAKERS_STEREO};
+	REQUIRE(obs_reset_audio(&info));
+	register_audio_source("ffmpeg_source");
+
+	struct Playback {
+		size_t captured = 0;
+		size_t monitored = 0;
+		bool muted = false;
+	} playback;
+	auto receive = [](void *param, obs_source_t *source, const audio_data *data, bool muted) {
+		auto &state = *static_cast<Playback *>(param);
+		state.captured += data->frames;
+		state.muted = muted;
+		if (test_source_active_for_monitoring(source)) {
+			state.monitored += data->frames;
+		}
+	};
+	Source media(obs_source_create_private("ffmpeg_source", "preview media", nullptr), obs_source_release);
+	REQUIRE(media);
+	using Scene = std::unique_ptr<obs_scene_t, decltype(&obs_scene_release)>;
+	Scene scene(obs_scene_create_private("preview"), obs_scene_release);
+	REQUIRE(scene);
+	auto *preview = obs_scene_get_source(scene.get());
+	obs_source_add_audio_capture_callback(media.get(), receive, &playback);
+	REQUIRE(obs_scene_add(scene.get(), media.get()));
+	obs_source_inc_active(preview);
+
+	const auto check_playback = [&](bool muted, bool audible) {
+		playback = {};
+		submit_audio(media.get(), 48000);
+		CHECK(playback.captured == 480);
+		CHECK(playback.muted == muted);
+		CHECK(playback.monitored == (audible ? 480 : 0));
+	};
+	check_playback(false, true);
+	obs_source_set_muted(media.get(), true);
+	check_playback(true, true);
+	obs_activate_videos_on_backstage(preview);
+	check_playback(true, false);
+	obs_source_set_muted(media.get(), false);
+	check_playback(true, false);
+	Source removed(obs_source_create_private("ffmpeg_source", "removed during preview", nullptr),
+		       obs_source_release);
+	REQUIRE(removed);
+	auto *item = obs_scene_add(scene.get(), removed.get());
+	REQUIRE(item);
+	CHECK_FALSE(test_source_active_for_monitoring(removed.get()));
+	obs_sceneitem_remove(item);
+	obs_source_inc_active(removed.get());
+	CHECK(test_source_active_for_monitoring(removed.get()));
+	obs_source_dec_active(removed.get());
+
+	obs_deactivate_videos_on_backstage(preview);
+	check_playback(false, true);
+
+	Source added(obs_source_create_private("ffmpeg_source", "added after preview", nullptr), obs_source_release);
+	REQUIRE(added);
+	REQUIRE(obs_scene_add(scene.get(), added.get()));
+	CHECK(test_source_active_for_monitoring(added.get()));
+	obs_source_dec_active(preview);
+	check_playback(false, false);
+	obs_source_remove_audio_capture_callback(media.get(), receive, &playback);
 }
 
 TEST_CASE("Monitoring modes survive save and reload independently of mute and tracks", "[core][audio][monitoring]")

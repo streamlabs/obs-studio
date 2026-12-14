@@ -281,6 +281,7 @@ enum view_type {
 	INVALID_VIEW,
 	MAIN_VIEW,
 	AUX_VIEW,
+	STUDIO_PREVIEW,
 };
 
 struct obs_view {
@@ -1132,11 +1133,26 @@ struct obs_source {
 
 	/* canvas this source belongs to (only used for scenes) */
 	obs_weak_canvas_t *canvas;
+
+	volatile long studio_preview_refs;
 };
 
 static inline bool monitoring_type_enabled(enum obs_monitoring_type type)
 {
 	return type == OBS_MONITORING_TYPE_MONITOR_ONLY || type == OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT;
+}
+
+static inline bool source_active_for_monitoring(const obs_source_t *source)
+{
+	long active = os_atomic_load_long(&source->activate_refs);
+	if (!active)
+		return false;
+
+	/* Studio Mode can share one Media Source between the preview and the live scene. */
+	long previews = os_atomic_load_long(&source->studio_preview_refs);
+	if (previews && strcmp(source->info.id, "ffmpeg_source") == 0)
+		return active > previews;
+	return !os_atomic_load_bool(&source->on_backstage);
 }
 
 extern void set_source_audio_output_buf_size(struct obs_source *source, size_t canvases);

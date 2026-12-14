@@ -20,6 +20,8 @@
 #include <thread>
 #include <vector>
 
+extern "C" bool test_source_active_for_monitoring(const obs_source_t *source);
+
 namespace {
 
 using namespace std::chrono_literals;
@@ -602,6 +604,51 @@ TEST_CASE("Audio routing keeps shared source visibility independent between canv
 	fixture.check_levels(0.0f, kLevel);
 	obs_sceneitem_set_visible(horizontal, true);
 	fixture.check_levels(kLevel, kLevel);
+}
+
+TEST_CASE("Studio Mode monitors a shared Media Source only while live", "[core][audio][monitoring][graphics]")
+{
+	AudioRoutingFixture fixture;
+	auto media = pcm_input_type("ffmpeg_source");
+	obs_register_source(&media);
+	Source source(obs_source_create_private("ffmpeg_source", "studio media", nullptr), obs_source_release);
+	REQUIRE(source);
+	auto *live = fixture.scene("live");
+	auto *preview = fixture.scene("preview");
+	fixture.add(live, source.get(), fixture.canvases[0]);
+	fixture.add(preview, source.get(), fixture.canvases[0]);
+	fixture.publish(live);
+	fixture.transition.reset(obs_source_create_private(kTransitionId, "studio preview", nullptr));
+	REQUIRE(fixture.transition);
+	auto *transition = fixture.transition.get();
+	obs_transition_set(transition, obs_scene_get_source(live));
+	obs_activate_videos_on_backstage(transition);
+	CHECK(test_source_active_for_monitoring(source.get()));
+
+	obs_activate_videos_on_backstage(obs_scene_get_source(preview));
+	obs_transition_set(transition, obs_scene_get_source(preview));
+	CHECK(test_source_active_for_monitoring(source.get()));
+	obs_set_output_source(0, nullptr);
+	CHECK(obs_source_active(source.get()));
+	CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+
+	obs_deactivate_videos_on_backstage(obs_scene_get_source(preview));
+	fixture.publish(live);
+	CHECK(test_source_active_for_monitoring(source.get()));
+	Source added(obs_source_create_private("ffmpeg_source", "new preview media", nullptr), obs_source_release);
+	REQUIRE(added);
+	fixture.add(preview, added.get(), fixture.canvases[0]);
+	CHECK(obs_source_active(added.get()));
+	CHECK_FALSE(test_source_active_for_monitoring(added.get()));
+	fixture.publish(preview);
+	CHECK(test_source_active_for_monitoring(added.get()));
+	obs_deactivate_videos_on_backstage(transition);
+	CHECK(test_source_active_for_monitoring(added.get()));
+
+	obs_source_inc_active(transition);
+	obs_deactivate_videos_on_backstage(transition);
+	CHECK(obs_source_active(transition));
+	obs_source_dec_active(transition);
 }
 
 TEST_CASE("Monitoring shortcuts preserve program audio on the assigned track",
