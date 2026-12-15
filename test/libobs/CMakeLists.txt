@@ -17,6 +17,7 @@ include(Catch)
 add_executable(
   libobs_unit_tests
   test-basic-lifecycle.cpp
+  test-properties.cpp
   test-capture-status.cpp
   test-audio-config.cpp
   test-audio-routing.cpp
