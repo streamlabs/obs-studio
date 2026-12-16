@@ -12,10 +12,10 @@ Imported Targets
 
 .. versionadded:: 2.0
 
-This module defines the :prop_tgt:`IMPORTED` targets:
+This module defines the following targets:
 
 ``CEF::Wrapper``
-  Static library loading wrapper
+  Static library loading wrapper, built from the SDK on Windows x64 with CEF M138 and newer.
 
 ``CEF::Library``
   Chromium Embedded Library
@@ -68,7 +68,7 @@ if(NOT DEFINED CEF_ROOT_DIR OR CEF_ROOT_DIR STREQUAL "")
   message(
     FATAL_ERROR
     "CEF_ROOT_DIR is not set - if ENABLE_BROWSER is enabled, "
-    "a CEF distribution with compiled wrapper library is required.\n"
+    "a CEF distribution is required.\n"
     "Please download a CEF distribution for your appropriate architecture "
     "and specify CEF_ROOT_DIR to its location"
   )
@@ -142,9 +142,20 @@ endif()
 
 set(_CEF_WINDOWS_SANDBOX_REQUIRED FALSE)
 set(_CEF_WINDOWS_BOOTSTRAP_REQUIRED FALSE)
+set(_CEF_BUILD_WRAPPER FALSE)
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND (ENABLE_BROWSER OR CEF_REQUIRE_SANDBOX))
   if(VERSION_MAJOR GREATER_EQUAL 138)
     set(_CEF_WINDOWS_BOOTSTRAP_REQUIRED TRUE)
+    if(ENABLE_BROWSER AND CMAKE_VS_PLATFORM_NAME STREQUAL "x64")
+      set(_CEF_BUILD_WRAPPER TRUE)
+      if(
+        NOT EXISTS "${CEF_ROOT_DIR}/libcef_dll/CMakeLists.txt"
+        OR NOT EXISTS "${CEF_ROOT_DIR}/cmake/cef_variables.cmake"
+        OR NOT EXISTS "${CEF_ROOT_DIR}/cmake/cef_macros.cmake"
+      )
+        message(FATAL_ERROR "Windows x64 requires a CEF SDK with wrapper sources in ${CEF_ROOT_DIR}/libcef_dll.")
+      endif()
+    endif()
   else()
     set(_CEF_WINDOWS_SANDBOX_REQUIRED TRUE)
   endif()
@@ -158,6 +169,10 @@ if(
 )
   set(_CEF_ROOT_EXPLICIT TRUE)
   set(_CEF_ROOT "${CEF_ROOT_DIR}")
+  if(_CEF_BUILD_WRAPPER)
+    set(CEF_RUNTIME_LIBRARY_FLAG "")
+    include("${CEF_ROOT_DIR}/cmake/cef_macros.cmake")
+  endif()
   include("${CEF_ROOT_DIR}/cmake/cef_variables.cmake")
   unset(_CEF_ROOT)
   unset(_CEF_ROOT_EXPLICIT)
@@ -183,7 +198,30 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL Windows)
   if(NOT CEF_LIBRARY_RELEASE)
     set(CEF_LIBRARY_RELEASE "${CEF_IMPLIB_RELEASE}")
   endif()
+endif()
 
+if(_CEF_BUILD_WRAPPER)
+  # The SDK's prebuilt wrapper uses a newer MSVC toolset than the OBS linker.
+  if(NOT TARGET CEF::Wrapper)
+    block()
+      set(BUILD_SHARED_LIBS OFF)
+      set(_wrapper_build_dir "${CMAKE_BINARY_DIR}/libcef_dll_wrapper")
+      add_subdirectory("${CEF_LIBCEF_DLL_WRAPPER_PATH}" "${_wrapper_build_dir}" EXCLUDE_FROM_ALL)
+      set_target_properties(
+        libcef_dll_wrapper
+        PROPERTIES
+          CXX_STANDARD 20
+          MSVC_RUNTIME_LIBRARY MultiThreaded
+          COMPILE_PDB_NAME libcef_dll_wrapper
+          COMPILE_PDB_OUTPUT_DIRECTORY "${_wrapper_build_dir}"
+      )
+      target_compile_definitions(libcef_dll_wrapper PRIVATE "$<$<CONFIG:Debug>:NDEBUG;_HAS_ITERATOR_DEBUGGING=0>")
+      target_compile_options(libcef_dll_wrapper PRIVATE $<$<CONFIG:Debug>:/U_DEBUG>)
+      target_include_directories(libcef_dll_wrapper INTERFACE "${CEF_INCLUDE_DIR}" "${CEF_ROOT_DIR}")
+      add_library(CEF::Wrapper ALIAS libcef_dll_wrapper)
+    endblock()
+  endif()
+elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL Windows)
   find_library(
     CEF_LIBRARY_WRAPPER_RELEASE
     NAMES cef_dll_wrapper libcef_dll_wrapper
@@ -337,7 +375,10 @@ if(_CEF_WINDOWS_SANDBOX_REQUIRED)
   endif()
 endif()
 
-set(_CEF_REQUIRED_VARS CEF_LIBRARY_RELEASE CEF_LIBRARY_WRAPPER_RELEASE CEF_INCLUDE_DIR)
+set(_CEF_REQUIRED_VARS CEF_LIBRARY_RELEASE CEF_INCLUDE_DIR)
+if(NOT _CEF_BUILD_WRAPPER)
+  list(APPEND _CEF_REQUIRED_VARS CEF_LIBRARY_WRAPPER_RELEASE)
+endif()
 if(_CEF_WINDOWS_SANDBOX_REQUIRED)
   list(APPEND _CEF_REQUIRED_VARS CEF_SANDBOX_LIBRARY_RELEASE)
 elseif(_CEF_WINDOWS_BOOTSTRAP_REQUIRED)

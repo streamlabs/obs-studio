@@ -491,3 +491,4 @@ jobs:
         uses: ./.github/actions/streamlabs-windows-artifacts
         with:
           target: ${{ matrix.architecture }}
+          config: ${{ needs.check-event.outputs.config }}

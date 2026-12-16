@@ -7,7 +7,9 @@ OBS 33 pins Windows x64 to CEF 7871 revision 5. The package uses OBS-based CEF c
 | [Windows x64 runtime and SDK](https://streamlabs-cef-dist.s3.us-west-2.amazonaws.com/cef_binary_7871_windows_x64_v5.zip) | `84fca3d4371266e20e5f3e7d1b3694f38247d25ba6adc2f71c508649e761cf76` |
 | [Windows x64 runtime symbols](https://streamlabs-cef-dist.s3.us-west-2.amazonaws.com/cef_binary_7871_windows_x64_v5_symbols.7z) | `b5999a3f1067f708e65895bea6aa3713623be483dbdeea8f89f2660234a11d70` |
 
-The ZIP includes the MSVC `/MT`, `/Zi` wrapper and its compiler PDB together in `build/libcef_dll_wrapper/Release/`. The symbols archive contains nine runtime PDBs. The packager verified each PDB against its binary and linked a C++ consumer against the wrapper. Both hosted archives matched the hashes above.
+The ZIP includes a prebuilt MSVC 14.52 wrapper. OBS builds `libcef_dll_wrapper` from the same SDK's `libcef_dll` sources with MSVC 14.44, `/MT` and `/Zi` so the wrapper matches the browser plugin and helper binaries. This leaves the Chromium runtime unchanged.
+
+The wrapper library and its compiler PDB are in `build_x64/libcef_dll_wrapper/<configuration>/`. Windows packaging collects this PDB and the nine runtime PDBs from the distribution. It skips the prebuilt wrapper's PDB.
 
 ## Windows launcher and signing
 

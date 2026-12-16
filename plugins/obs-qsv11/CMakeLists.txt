@@ -9,7 +9,31 @@ endif()
 add_library(obs-qsv11 MODULE)
 add_library(OBS::qsv11 ALIAS obs-qsv11)
 
-find_package(VPL 2.9 REQUIRED)
+if(CMAKE_VS_PLATFORM_NAME STREQUAL "x64" AND CMAKE_VS_PLATFORM_TOOLSET STREQUAL "v143")
+  # The 2026-10-23sl1 dispatcher uses an MSVC regex symbol missing from v143.
+  # Build its pinned revision without importing oneVPL's top-level packaging rules.
+  include(FetchContent)
+  FetchContent_Declare(
+    libvpl
+    URL https://github.com/intel/libvpl/archive/025d43d086a3e663184cb49febe86152bf05409f.tar.gz
+    URL_HASH SHA256=5314d04c5894fe0b464d1afe1c356d34a4685e9e8e08fa30ddff3392d0e7de41
+    SOURCE_SUBDIR
+    api
+    EXCLUDE_FROM_ALL
+    SYSTEM
+  )
+  block()
+    set(BUILD_SHARED_LIBS OFF)
+    set(BUILD_EXPERIMENTAL ON)
+    set(BUILD_TESTS OFF)
+    FetchContent_MakeAvailable(libvpl)
+    add_subdirectory("${libvpl_SOURCE_DIR}/libvpl" "${libvpl_BINARY_DIR}/dispatcher" EXCLUDE_FROM_ALL SYSTEM)
+    target_compile_options(VPL PRIVATE /GS /guard:cf)
+    add_library(VPL::VPL ALIAS VPL)
+  endblock()
+else()
+  find_package(VPL 2.9 REQUIRED)
+endif()
 
 if(OS_LINUX)
   find_package(Libva REQUIRED)

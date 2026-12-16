@@ -81,6 +81,29 @@ runs:
         git fetch origin --no-tags --no-recurse-submodules -q
         .github/scripts/build-ubuntu ${build_args}
 
+    - name: Ensure MSVC 14.44 and ATL are installed
+      if: runner.os == 'Windows' && inputs.target == 'x64'
+      shell: pwsh
+      run: |
+        $installerDir = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+        $vswhere = Join-Path $installerDir 'vswhere.exe'
+        $vsArgs = @('-latest', '-products', '*', '-version', '[18,19)', '-property', 'installationPath')
+        $vsPath = & $vswhere @vsArgs
+        if (-not $vsPath) { throw 'Visual Studio 2026 is required' }
+
+        $components = @(
+          'Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64',
+          'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL'
+        )
+        if ((& $vswhere @vsArgs -requires $components) -ne $vsPath) {
+          $installer = Join-Path $installerDir 'vs_installer.exe'
+          $add = $components -join ' --add '
+          $arguments = "modify --installPath `"$vsPath`" --add $add --quiet --norestart --nocache"
+          $process = Start-Process -FilePath $installer -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -notin 0, 3010) { throw "Visual Studio Installer failed with exit code $($process.ExitCode)" }
+          if ((& $vswhere @vsArgs -requires $components) -ne $vsPath) { throw 'MSVC 14.44 or ATL is missing' }
+        }
+
     - name: Run Windows Build
       if: runner.os == 'Windows'
       shell: pwsh
