@@ -2201,7 +2201,7 @@ static inline obs_source_t *dup_child(obs_scene_item_ptr_array_t *old_items, siz
 		}
 	}
 
-	return obs_source_duplicate(source, private ? obs_source_get_name(source) : NULL, private);
+	return obs_source_duplicate(source, obs_source_get_name(source), private);
 }
 
 static inline obs_source_t *new_ref(obs_source_t *source)
@@ -2345,7 +2345,8 @@ obs_scene_t *obs_scene_duplicate(obs_scene_t *scene, const char *name, enum obs_
 
 	for (size_t i = 0; i < items.num; i++) {
 		item = items.array[i];
-		source = make_unique ? dup_child(&items, i, new_scene, make_private) : new_ref(item->source);
+		source = (make_unique || item->is_group) ? dup_child(&items, i, new_scene, make_private)
+							 : new_ref(item->source);
 
 		if (source) {
 			struct obs_scene_item *new_item = obs_scene_add(new_scene, source);
@@ -2653,7 +2654,7 @@ static obs_sceneitem_t *obs_scene_add_internal(obs_scene_t *scene, obs_source_t 
 		goto release_source_and_fail;
 	}
 
-	if (!obs_source_add_active_child(scene->source, source)) {
+	if (!obs_source_can_add_active_child(scene->source, source)) {
 		blog(LOG_WARNING, "Failed to add source to scene due to "
 				  "infinite source recursion");
 		pthread_mutex_destroy(&mutex);
@@ -2695,6 +2696,7 @@ static obs_sceneitem_t *obs_scene_add_internal(obs_scene_t *scene, obs_source_t 
 
 	full_lock(scene);
 
+	obs_source_activate_child(scene->source, source);
 	if (insert_after) {
 		obs_sceneitem_t *next = insert_after->next;
 		if (next)
@@ -2737,25 +2739,6 @@ obs_sceneitem_t *obs_scene_add(obs_scene_t *scene, obs_source_t *source)
 
 	if (!item)
 		return NULL;
-
-	if (scene->source->on_backstage) {
-		source->on_backstage = scene->source->on_backstage;
-		obs_source_t *output_source = obs_get_output_source(0);
-		if (obs_source_get_type(output_source) ==
-		    OBS_SOURCE_TYPE_TRANSITION) {
-			obs_source_t *old = output_source;
-			output_source =
-				obs_transition_get_active_source(output_source);
-			obs_source_release(old);
-		}
-
-		if (scene->source != output_source) {
-			source->on_backstage = scene->source->on_backstage;
-		}
-
-		source->on_backstage = scene->source->on_backstage;
-		obs_source_release(output_source);
-	}
 
 	calldata_init_fixed(&params, stack, sizeof(stack));
 	calldata_set_ptr(&params, "scene", scene);

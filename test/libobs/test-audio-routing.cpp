@@ -1,6 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
-#include <obs.h>
+#include <obs.hpp>
 #include <obs-audio-routing.h>
 #include <util/darray.h>
 #include <util/platform.h>
@@ -19,6 +19,8 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+
+extern "C" bool test_source_active_for_monitoring(const obs_source_t *source);
 
 namespace {
 
@@ -129,10 +131,10 @@ float fade_in(void *, float t)
 	return t;
 }
 
-void register_test_types()
+obs_source_info pcm_input_type(const char *id)
 {
 	obs_source_info input{};
-	input.id = kInputId;
+	input.id = id;
 	input.type = OBS_SOURCE_TYPE_INPUT;
 	input.output_flags = OBS_SOURCE_AUDIO;
 	input.get_name = [](void *) {
@@ -143,6 +145,12 @@ void register_test_types()
 	};
 	input.destroy = [](void *) {
 	};
+	return input;
+}
+
+void register_test_types()
+{
+	auto input = pcm_input_type(kInputId);
 	obs_register_source(&input);
 
 	obs_source_info delayed = input;
@@ -419,12 +427,17 @@ struct AudioRoutingFixture {
 	}
 
 #ifdef OBS_TEST_TRANSITIONS_MODULE
-	void create_fade_to_color()
+	void load_transitions()
 	{
 		obs_module_t *module = nullptr;
 		REQUIRE(obs_open_module(&module, OBS_TEST_TRANSITIONS_MODULE, OBS_TEST_TRANSITIONS_DATA_PATH) ==
 			MODULE_SUCCESS);
 		REQUIRE(obs_init_module(module));
+	}
+
+	void create_fade_to_color()
+	{
+		load_transitions();
 		transition.reset(obs_source_create_private("fade_to_color_transition", "PCM Fade to Color", nullptr));
 		REQUIRE(transition);
 	}
@@ -591,6 +604,169 @@ TEST_CASE("Audio routing keeps shared source visibility independent between canv
 	fixture.check_levels(0.0f, kLevel);
 	obs_sceneitem_set_visible(horizontal, true);
 	fixture.check_levels(kLevel, kLevel);
+}
+
+TEST_CASE("Studio Mode monitors a shared Media Source only while live", "[core][audio][monitoring][graphics]")
+{
+	AudioRoutingFixture fixture;
+	auto media = pcm_input_type("ffmpeg_source");
+	obs_register_source(&media);
+	Source source(obs_source_create_private("ffmpeg_source", "studio media", nullptr), obs_source_release);
+	REQUIRE(source);
+	auto *live = fixture.scene("live");
+	auto *preview = fixture.scene("preview");
+	fixture.add(live, source.get(), fixture.canvases[0]);
+	fixture.add(preview, source.get(), fixture.canvases[0]);
+	fixture.publish(live);
+	fixture.transition.reset(obs_source_create_private(kTransitionId, "studio preview", nullptr));
+	REQUIRE(fixture.transition);
+	auto *transition = fixture.transition.get();
+	obs_transition_set(transition, obs_scene_get_source(live));
+	obs_activate_videos_on_backstage(transition);
+	CHECK(test_source_active_for_monitoring(source.get()));
+
+	obs_activate_videos_on_backstage(obs_scene_get_source(preview));
+	obs_transition_set(transition, obs_scene_get_source(preview));
+	CHECK(test_source_active_for_monitoring(source.get()));
+	obs_set_output_source(0, nullptr);
+	CHECK(obs_source_active(source.get()));
+	CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+
+	obs_deactivate_videos_on_backstage(obs_scene_get_source(preview));
+	fixture.publish(live);
+	CHECK(test_source_active_for_monitoring(source.get()));
+	Source added(obs_source_create_private("ffmpeg_source", "new preview media", nullptr), obs_source_release);
+	REQUIRE(added);
+	fixture.add(preview, added.get(), fixture.canvases[0]);
+	CHECK(obs_source_active(added.get()));
+	CHECK_FALSE(test_source_active_for_monitoring(added.get()));
+	fixture.publish(preview);
+	CHECK(test_source_active_for_monitoring(added.get()));
+	obs_deactivate_videos_on_backstage(transition);
+	CHECK(test_source_active_for_monitoring(added.get()));
+
+	obs_source_inc_active(transition);
+	obs_deactivate_videos_on_backstage(transition);
+	CHECK(obs_source_active(transition));
+	obs_source_dec_active(transition);
+}
+
+TEST_CASE("Studio Mode distinguishes live media from projector and virtual camera activations",
+	  "[core][audio][monitoring][graphics]")
+{
+	AudioRoutingFixture fixture;
+	auto media = pcm_input_type("ffmpeg_source");
+	obs_register_source(&media);
+	Source source(obs_source_create_private("ffmpeg_source", "preview media", nullptr), obs_source_release);
+	REQUIRE(source);
+	auto *preview = fixture.scene("preview");
+	auto *scene = obs_scene_get_source(preview);
+	fixture.transition.reset(obs_source_create_private(kTransitionId, "studio preview", nullptr));
+	REQUIRE(fixture.transition);
+	auto *transition = fixture.transition.get();
+
+	SECTION("Stopping the preview transition preserves the scene's separate backstage mute")
+	{
+		fixture.add(preview, source.get(), fixture.canvases[0]);
+		obs_activate_scene_on_backstage(scene);
+		CHECK(test_source_active_for_monitoring(source.get()));
+		obs_activate_videos_on_backstage(scene);
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		obs_transition_set(transition, scene);
+		obs_activate_videos_on_backstage(transition);
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		obs_deactivate_videos_on_backstage(transition);
+		CHECK(obs_source_active(source.get()));
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		obs_deactivate_videos_on_backstage(scene);
+		CHECK(test_source_active_for_monitoring(source.get()));
+		obs_deactivate_scene_on_backstage(scene);
+		CHECK_FALSE(obs_source_active(source.get()));
+	}
+
+	SECTION("A projected preview loses monitoring as soon as its shared media leaves program")
+	{
+		auto *live = fixture.scene("live");
+		fixture.add(live, source.get(), fixture.canvases[0]);
+		fixture.publish(live);
+		obs_activate_scene_on_backstage(scene);
+		Source projector(scene, obs_deactivate_scene_on_backstage);
+		obs_activate_videos_on_backstage(scene);
+		fixture.add(preview, source.get(), fixture.canvases[0]);
+		CHECK(test_source_active_for_monitoring(source.get()));
+		obs_set_output_source(0, nullptr);
+		CHECK(obs_source_active(source.get()));
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+
+		fixture.publish(live);
+		obs_transition_set(transition, scene);
+		obs_activate_videos_on_backstage(transition);
+		obs_source_inc_showing(scene);
+		CHECK(test_source_active_for_monitoring(source.get()));
+		obs_set_output_source(0, nullptr);
+		CHECK(obs_source_active(source.get()));
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		projector.reset();
+		obs_source_dec_showing(scene);
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		fixture.publish(preview);
+		CHECK(test_source_active_for_monitoring(source.get()));
+		obs_deactivate_videos_on_backstage(transition);
+		CHECK(test_source_active_for_monitoring(source.get()));
+		obs_activate_scene_on_backstage(scene);
+		obs_set_output_source(0, nullptr);
+		CHECK(test_source_active_for_monitoring(source.get()));
+		obs_deactivate_scene_on_backstage(scene);
+	}
+
+	SECTION("Opening a projector or virtual camera does not make preview media live")
+	{
+		fixture.add(preview, source.get(), fixture.canvases[0]);
+		obs_transition_set(transition, scene);
+		obs_activate_videos_on_backstage(transition);
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		obs_activate_scene_on_backstage(scene);
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		obs_deactivate_scene_on_backstage(scene);
+		CHECK_FALSE(test_source_active_for_monitoring(source.get()));
+		obs_deactivate_videos_on_backstage(transition);
+		CHECK_FALSE(obs_source_active(source.get()));
+	}
+}
+
+TEST_CASE("Monitoring shortcuts preserve program audio on the assigned track",
+	  "[core][audio][monitoring][routing][graphics]")
+{
+	AudioRoutingFixture fixture;
+	obs_set_audio_monitoring_device("Unused test device", "unused-routing-test-device");
+	auto *source = fixture.input.get();
+	auto *scene = fixture.scene("monitored source");
+	fixture.add(scene, source, fixture.canvases[0]);
+	fixture.publish(scene);
+
+	auto check_program = [&](float expected) {
+		CHECK_FALSE(obs_source_muted(source));
+		CHECK(obs_source_get_audio_mixers(source) == 1);
+		fixture.check_levels(expected, 0.0f, 350ms);
+	};
+
+	obs_source_set_monitoring_type(source, OBS_MONITORING_TYPE_MONITOR_ONLY);
+	check_program(0.0f);
+	obs_source_set_monitoring_enabled(source, false);
+	CHECK_FALSE(obs_source_get_monitoring_enabled(source));
+	check_program(0.0f);
+	obs_source_set_monitoring_enabled(source, true);
+	CHECK(obs_source_get_monitoring_type(source) == OBS_MONITORING_TYPE_MONITOR_ONLY);
+	check_program(0.0f);
+
+	obs_source_set_monitoring_enabled(source, false);
+	obs_source_set_monitoring_type(source, OBS_MONITORING_TYPE_NONE);
+	check_program(kLevel);
+	obs_source_set_monitoring_enabled(source, true);
+	CHECK(obs_source_get_monitoring_type(source) == OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
+	check_program(kLevel);
+	obs_source_set_monitoring_enabled(source, false);
+	check_program(kLevel);
 }
 
 TEST_CASE("Audio routing intersects nested canvas paths and hidden ancestors", "[core][audio][routing][graphics]")
@@ -793,6 +969,60 @@ TEST_CASE("Audio routing retains unity gain for shared leaves during a scene tra
 }
 
 #ifdef OBS_TEST_TRANSITIONS_MODULE
+TEST_CASE("Stinger restores the private media source's monitoring mode", "[audio][routing][stinger][graphics]")
+{
+	AudioRoutingFixture fixture;
+	fixture.load_transitions();
+	auto media = pcm_input_type("ffmpeg_source");
+	obs_register_source(&media);
+
+	OBSProperties properties = obs_get_source_properties("obs_stinger_transition");
+	auto *list = obs_properties_get(properties, "audio_monitoring");
+	REQUIRE(list);
+	REQUIRE(obs_property_list_item_count(list) == 3);
+	CHECK(obs_property_list_item_int(list, 0) == OBS_MONITORING_TYPE_NONE);
+	CHECK(obs_property_list_item_int(list, 1) == OBS_MONITORING_TYPE_MONITOR_ONLY);
+	CHECK(obs_property_list_item_int(list, 2) == OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
+
+	const struct {
+		const char *json;
+		obs_monitoring_type expected;
+	} cases[] = {
+		{"{}", OBS_MONITORING_TYPE_NONE},
+		{R"({"audio_monitoring":0})", OBS_MONITORING_TYPE_NONE},
+		{R"({"audio_monitoring":1})", OBS_MONITORING_TYPE_MONITOR_ONLY},
+		{R"({"audio_monitoring":2})", OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT},
+		{R"({"enable_monitoring":false})", OBS_MONITORING_TYPE_NONE},
+		{R"({"enable_monitoring":true})", OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT},
+		{R"({"audio_monitoring":1,"enable_monitoring":true})", OBS_MONITORING_TYPE_MONITOR_ONLY},
+	};
+	for (const auto &[json, expected] : cases) {
+		CAPTURE(json);
+		OBSDataAutoRelease settings = obs_data_create_from_json(json);
+		Source stinger(obs_source_create_private("obs_stinger_transition", "test stinger", settings),
+			       obs_source_release);
+		REQUIRE(stinger);
+		obs_queue_task(
+			OBS_TASK_GRAPHICS, [](void *s) { obs_source_video_tick(static_cast<obs_source_t *>(s), 0); },
+			stinger.get(), true);
+		int mode = -1;
+		obs_source_enum_full_tree(
+			stinger.get(),
+			[](obs_source_t *, obs_source_t *child, void *data) {
+				if (strcmp(obs_source_get_id(child), "ffmpeg_source") == 0) {
+					*static_cast<int *>(data) = obs_source_get_monitoring_type(child);
+				}
+			},
+			&mode);
+		CHECK(mode == expected);
+		OBSDataAutoRelease saved = obs_save_source(stinger.get());
+		OBSDataAutoRelease saved_settings = obs_data_get_obj(saved, "settings");
+		REQUIRE(saved_settings);
+		CHECK(obs_data_get_int(saved_settings, "audio_monitoring") == expected);
+		CHECK_FALSE(obs_data_has_user_value(saved_settings, "enable_monitoring"));
+	}
+}
+
 TEST_CASE("Audio routing preserves shared source unity through Fade to Color", "[core][audio][routing][graphics]")
 {
 	bool multiple_rendering = false;

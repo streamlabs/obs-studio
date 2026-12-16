@@ -12,17 +12,21 @@ Imported Targets
 
 .. versionadded:: 2.0
 
-This module defines the :prop_tgt:`IMPORTED` targets:
+This module defines the following targets:
 
 ``CEF::Wrapper``
-  Static library loading wrapper
+  Static library loading wrapper, built from the SDK on Windows x64 with CEF M138 and newer.
 
 ``CEF::Library``
   Chromium Embedded Library
 
 ``CEF::Sandbox``
-  Windows Chromium sandbox static library. Available when a 64-bit Windows
-  browser build requests sandbox support.
+  Windows Chromium sandbox static library for CEF before M138.
+
+``CEF::Bootstrap``
+  Windows bootstrap host interface for CEF M138 and newer. The
+  ``CEF::BootstrapWin`` and ``CEF::BootstrapConsole`` imported executable
+  targets provide the launchers.
 
 Result Variables
 ^^^^^^^^^^^^^^^^
@@ -49,6 +53,8 @@ The following cache variables may also be set:
   Path to the debug library component of CEF.
 ``CEF_SANDBOX_LIBRARY_RELEASE``
   Path to the optimized Windows CEF sandbox static library.
+``CEF_BOOTSTRAP_RELEASE`` and ``CEF_BOOTSTRAP_CONSOLE_RELEASE``
+  Paths to the Windows CEF bootstrap launchers.
 ``CEF_INCLUDE_DIR``
   Directory containing ``cef_version.h``.
 
@@ -62,7 +68,7 @@ if(NOT DEFINED CEF_ROOT_DIR OR CEF_ROOT_DIR STREQUAL "")
   message(
     FATAL_ERROR
     "CEF_ROOT_DIR is not set - if ENABLE_BROWSER is enabled, "
-    "a CEF distribution with compiled wrapper library is required.\n"
+    "a CEF distribution is required.\n"
     "Please download a CEF distribution for your appropriate architecture "
     "and specify CEF_ROOT_DIR to its location"
   )
@@ -84,6 +90,10 @@ if(NOT DEFINED _CEF_CACHED_DISCOVERY_KEY OR NOT "${_CEF_CACHED_DISCOVERY_KEY}" S
       CEF_LIBRARY_WRAPPER_RELEASE
       CEF_LIBRARY_WRAPPER_DEBUG
       CEF_SANDBOX_LIBRARY_RELEASE
+      CEF_BOOTSTRAP_RELEASE
+      CEF_BOOTSTRAP_CONSOLE_RELEASE
+      CEF_HAS_CHROME_RUNTIME_SETTING
+      CEF_HAS_LOOPBACK_NETWORK_PERMISSION
       CEF_LIBRARY
   )
     if(DEFINED CACHE{${_CEF_CACHED_RESULT}})
@@ -113,21 +123,6 @@ find_path(
   DOC "Chromium Embedded Framework include directory."
 )
 
-set(_CEF_WINDOWS_SANDBOX_REQUIRED FALSE)
-if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND (ENABLE_BROWSER OR CEF_REQUIRE_SANDBOX))
-  set(_CEF_WINDOWS_SANDBOX_REQUIRED TRUE)
-endif()
-
-# The CEF binary distribution carries the authoritative system-library list
-# for cef_sandbox. Use it when present instead of maintaining a second copy.
-if(_CEF_WINDOWS_SANDBOX_REQUIRED AND EXISTS "${CEF_ROOT_DIR}/cmake/cef_variables.cmake")
-  set(_CEF_ROOT_EXPLICIT TRUE)
-  set(_CEF_ROOT "${CEF_ROOT_DIR}")
-  include("${CEF_ROOT_DIR}/cmake/cef_variables.cmake")
-  unset(_CEF_ROOT)
-  unset(_CEF_ROOT_EXPLICIT)
-endif()
-
 if(CEF_INCLUDE_DIR)
   file(
     STRINGS "${CEF_INCLUDE_DIR}/cef_version.h"
@@ -143,6 +138,44 @@ else()
     message(AUTHOR_WARNING "Failed to find Chromium Embedded Framework version.")
   endif()
   set(CEF_VERSION 0.0.0)
+endif()
+
+set(_CEF_WINDOWS_SANDBOX_REQUIRED FALSE)
+set(_CEF_WINDOWS_BOOTSTRAP_REQUIRED FALSE)
+set(_CEF_BUILD_WRAPPER FALSE)
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND (ENABLE_BROWSER OR CEF_REQUIRE_SANDBOX))
+  if(VERSION_MAJOR GREATER_EQUAL 138)
+    set(_CEF_WINDOWS_BOOTSTRAP_REQUIRED TRUE)
+    if(ENABLE_BROWSER AND CMAKE_VS_PLATFORM_NAME STREQUAL "x64")
+      set(_CEF_BUILD_WRAPPER TRUE)
+      if(
+        NOT EXISTS "${CEF_ROOT_DIR}/libcef_dll/CMakeLists.txt"
+        OR NOT EXISTS "${CEF_ROOT_DIR}/cmake/cef_variables.cmake"
+        OR NOT EXISTS "${CEF_ROOT_DIR}/cmake/cef_macros.cmake"
+      )
+        message(FATAL_ERROR "Windows x64 requires a CEF SDK with wrapper sources in ${CEF_ROOT_DIR}/libcef_dll.")
+      endif()
+    endif()
+  else()
+    set(_CEF_WINDOWS_SANDBOX_REQUIRED TRUE)
+  endif()
+endif()
+
+# CEF declares its runtime files; older distributions also declare the
+# authoritative static sandbox link list.
+if(
+  (_CEF_WINDOWS_SANDBOX_REQUIRED OR _CEF_WINDOWS_BOOTSTRAP_REQUIRED)
+  AND EXISTS "${CEF_ROOT_DIR}/cmake/cef_variables.cmake"
+)
+  set(_CEF_ROOT_EXPLICIT TRUE)
+  set(_CEF_ROOT "${CEF_ROOT_DIR}")
+  if(_CEF_BUILD_WRAPPER)
+    set(CEF_RUNTIME_LIBRARY_FLAG "")
+    include("${CEF_ROOT_DIR}/cmake/cef_macros.cmake")
+  endif()
+  include("${CEF_ROOT_DIR}/cmake/cef_variables.cmake")
+  unset(_CEF_ROOT)
+  unset(_CEF_ROOT_EXPLICIT)
 endif()
 
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL Windows)
@@ -165,7 +198,30 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL Windows)
   if(NOT CEF_LIBRARY_RELEASE)
     set(CEF_LIBRARY_RELEASE "${CEF_IMPLIB_RELEASE}")
   endif()
+endif()
 
+if(_CEF_BUILD_WRAPPER)
+  # The SDK's prebuilt wrapper uses a newer MSVC toolset than the OBS linker.
+  if(NOT TARGET CEF::Wrapper)
+    block()
+      set(BUILD_SHARED_LIBS OFF)
+      set(_wrapper_build_dir "${CMAKE_BINARY_DIR}/libcef_dll_wrapper")
+      add_subdirectory("${CEF_LIBCEF_DLL_WRAPPER_PATH}" "${_wrapper_build_dir}" EXCLUDE_FROM_ALL)
+      set_target_properties(
+        libcef_dll_wrapper
+        PROPERTIES
+          CXX_STANDARD 20
+          MSVC_RUNTIME_LIBRARY MultiThreaded
+          COMPILE_PDB_NAME libcef_dll_wrapper
+          COMPILE_PDB_OUTPUT_DIRECTORY "${_wrapper_build_dir}"
+      )
+      target_compile_definitions(libcef_dll_wrapper PRIVATE "$<$<CONFIG:Debug>:NDEBUG;_HAS_ITERATOR_DEBUGGING=0>")
+      target_compile_options(libcef_dll_wrapper PRIVATE $<$<CONFIG:Debug>:/U_DEBUG>)
+      target_include_directories(libcef_dll_wrapper INTERFACE "${CEF_INCLUDE_DIR}" "${CEF_ROOT_DIR}")
+      add_library(CEF::Wrapper ALIAS libcef_dll_wrapper)
+    endblock()
+  endif()
+elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL Windows)
   find_library(
     CEF_LIBRARY_WRAPPER_RELEASE
     NAMES cef_dll_wrapper libcef_dll_wrapper
@@ -237,6 +293,26 @@ endif()
 include(SelectLibraryConfigurations)
 select_library_configurations(CEF)
 
+if(_CEF_WINDOWS_BOOTSTRAP_REQUIRED)
+  find_program(
+    CEF_BOOTSTRAP_RELEASE
+    NAMES bootstrap.exe
+    NO_DEFAULT_PATH
+    PATHS "${CEF_ROOT_DIR}/Release"
+    DOC "Windows CEF sandbox bootstrap launcher."
+  )
+  find_program(
+    CEF_BOOTSTRAP_CONSOLE_RELEASE
+    NAMES bootstrapc.exe
+    NO_DEFAULT_PATH
+    PATHS "${CEF_ROOT_DIR}/Release"
+    DOC "Windows CEF sandbox console launcher."
+  )
+  if(NOT EXISTS "${CEF_ROOT_DIR}/Release/chrome_elf.dll")
+    message(FATAL_ERROR "CEF bootstrap requires Release/chrome_elf.dll beside the host launcher.")
+  endif()
+endif()
+
 if(_CEF_WINDOWS_SANDBOX_REQUIRED)
   find_library(
     CEF_SANDBOX_LIBRARY_RELEASE
@@ -299,9 +375,14 @@ if(_CEF_WINDOWS_SANDBOX_REQUIRED)
   endif()
 endif()
 
-set(_CEF_REQUIRED_VARS CEF_LIBRARY_RELEASE CEF_LIBRARY_WRAPPER_RELEASE CEF_INCLUDE_DIR)
+set(_CEF_REQUIRED_VARS CEF_LIBRARY_RELEASE CEF_INCLUDE_DIR)
+if(NOT _CEF_BUILD_WRAPPER)
+  list(APPEND _CEF_REQUIRED_VARS CEF_LIBRARY_WRAPPER_RELEASE)
+endif()
 if(_CEF_WINDOWS_SANDBOX_REQUIRED)
   list(APPEND _CEF_REQUIRED_VARS CEF_SANDBOX_LIBRARY_RELEASE)
+elseif(_CEF_WINDOWS_BOOTSTRAP_REQUIRED)
+  list(APPEND _CEF_REQUIRED_VARS CEF_BOOTSTRAP_RELEASE CEF_BOOTSTRAP_CONSOLE_RELEASE)
 endif()
 
 find_package_handle_standard_args(
@@ -315,6 +396,8 @@ mark_as_advanced(
   CEF_LIBRARY_WRAPPER_RELEASE
   CEF_LIBRARY_WRAPPER_DEBUG
   CEF_SANDBOX_LIBRARY_RELEASE
+  CEF_BOOTSTRAP_RELEASE
+  CEF_BOOTSTRAP_CONSOLE_RELEASE
   CEF_INCLUDE_DIR
 )
 
@@ -392,6 +475,17 @@ if(_CEF_WINDOWS_SANDBOX_REQUIRED AND NOT TARGET CEF::Sandbox)
         "PSAPI_VERSION=1;CEF_USE_SANDBOX;$<$<CONFIG:Debug>:NDEBUG>;$<$<CONFIG:Debug>:_HAS_ITERATOR_DEBUGGING=0>"
   )
   set_property(TARGET CEF::Sandbox PROPERTY INTERFACE_COMPILE_OPTIONS "$<$<CONFIG:Debug>:/U_DEBUG>")
+endif()
+
+if(_CEF_WINDOWS_BOOTSTRAP_REQUIRED AND NOT TARGET CEF::Bootstrap)
+  add_library(CEF::Bootstrap INTERFACE IMPORTED GLOBAL)
+  set_property(TARGET CEF::Bootstrap PROPERTY INTERFACE_INCLUDE_DIRECTORIES "${CEF_INCLUDE_DIR}" "${CEF_ROOT_DIR}")
+  set_property(TARGET CEF::Bootstrap PROPERTY INTERFACE_COMPILE_DEFINITIONS "CEF_USE_BOOTSTRAP")
+
+  add_executable(CEF::BootstrapWin IMPORTED GLOBAL)
+  set_property(TARGET CEF::BootstrapWin PROPERTY IMPORTED_LOCATION "${CEF_BOOTSTRAP_RELEASE}")
+  add_executable(CEF::BootstrapConsole IMPORTED GLOBAL)
+  set_property(TARGET CEF::BootstrapConsole PROPERTY IMPORTED_LOCATION "${CEF_BOOTSTRAP_CONSOLE_RELEASE}")
 endif()
 
 include(FeatureSummary)

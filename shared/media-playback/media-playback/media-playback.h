@@ -45,6 +45,7 @@ struct mp_media_info {
 	bool is_linear_alpha;
 	bool hardware_decoding;
 	bool is_local_file;
+	bool seekable;
 	bool enable_caching;
 	int64_t volume;
 	bool reconnecting;

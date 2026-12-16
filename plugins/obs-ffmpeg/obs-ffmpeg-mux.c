@@ -17,6 +17,7 @@
 #include "ffmpeg-mux/ffmpeg-mux.h"
 #include "obs-ffmpeg-mux.h"
 #include "obs-ffmpeg-formats.h"
+#include "../recording-split.h"
 
 #include <libavformat/avformat.h>
 
@@ -106,6 +107,7 @@ static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 	proc_handler_t *ph = obs_output_get_proc_handler(output);
 	proc_handler_add(ph, "void get_last_file(out string path)", get_last_file, stream);
 	signal_handler_t *sh = obs_output_get_signal_handler(output);
+	signal_handler_add(sh, RESOLVE_SPLIT_FILE_SIGNAL);
 	signal_handler_add(sh, "void file_changed(string next_file)");
 
 	proc_handler_add(ph, "void split_file(out bool split_file_enabled)", split_file_proc, stream);
@@ -384,7 +386,6 @@ static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_da
 		stream->max_time = obs_data_get_int(settings, "max_time_sec") * 1000000LL;
 		stream->max_size = obs_data_get_int(settings, "max_size_mb") * (1024 * 1024);
 		stream->split_file = obs_data_get_bool(settings, "split_file");
-		stream->allow_overwrite = obs_data_get_bool(settings, "allow_overwrite");
 		stream->cur_size = 0;
 		stream->sent_headers = false;
 	}
@@ -515,34 +516,7 @@ static void signal_failure(struct ffmpeg_muxer *stream)
 	os_atomic_set_bool(&stream->capturing, false);
 }
 
-static void find_best_filename(struct dstr *path, bool space)
-{
-	int num = 2;
-
-	if (!os_file_exists(path->array))
-		return;
-
-	const char *ext = strrchr(path->array, '.');
-	if (!ext)
-		return;
-
-	size_t extstart = ext - path->array;
-	struct dstr testpath;
-	dstr_init_copy_dstr(&testpath, path);
-	for (;;) {
-		dstr_resize(&testpath, extstart);
-		dstr_catf(&testpath, space ? " (%d)" : "_%d", num++);
-		dstr_cat(&testpath, ext);
-
-		if (!os_file_exists(testpath.array)) {
-			dstr_free(path);
-			dstr_init_move(path, &testpath);
-			break;
-		}
-	}
-}
-
-static void generate_filename(struct ffmpeg_muxer *stream, struct dstr *dst, bool overwrite)
+static void generate_filename(struct ffmpeg_muxer *stream, struct dstr *dst, bool splitting)
 {
 	obs_data_t *settings = obs_output_get_settings(stream->output);
 	const char *dir = obs_data_get_string(settings, "directory");
@@ -567,8 +541,8 @@ static void generate_filename(struct ffmpeg_muxer *stream, struct dstr *dst, boo
 		*slash = '/';
 	}
 
-	if (!overwrite)
-		find_best_filename(dst, space);
+	if (splitting)
+		select_split_filename(obs_output_get_signal_handler(stream->output), dst, space);
 
 	bfree(filename);
 	obs_data_release(settings);
@@ -708,7 +682,7 @@ static bool send_new_filename(struct ffmpeg_muxer *stream, const char *filename)
 
 static bool prepare_split_file(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
 {
-	generate_filename(stream, &stream->path, stream->allow_overwrite);
+	generate_filename(stream, &stream->path, true);
 	info("Changing output file to '%s'", stream->path.array);
 
 	if (!send_new_filename(stream, stream->path.array)) {
@@ -895,20 +869,16 @@ static const char *replay_buffer_getname(void *type)
 	return obs_module_text("ReplayBuffer");
 }
 
-static void replay_buffer_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+static void save_replay_proc(void *data, calldata_t *cd)
 {
-	UNUSED_PARAMETER(id);
-	UNUSED_PARAMETER(hotkey);
 
-	if (!pressed)
-		return;
-
+	UNUSED_PARAMETER(cd);
 	struct ffmpeg_muxer *stream = data;
 
 	if (os_atomic_load_bool(&stream->active)) {
 		obs_encoder_t *vencoder = obs_output_get_video_encoder(stream->output);
 		if (obs_encoder_paused(vencoder)) {
-			info("Could not save buffer because encoders paused");
+			info("Could not save buffer because the encoder is paused");
 			return;
 		}
 
@@ -916,10 +886,11 @@ static void replay_buffer_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hot
 	}
 }
 
-static void save_replay_proc(void *data, calldata_t *cd)
+static void get_last_replay(void *data, calldata_t *cd)
 {
-	replay_buffer_hotkey(data, 0, NULL, true);
-	UNUSED_PARAMETER(cd);
+	struct ffmpeg_muxer *stream = data;
+	if (!os_atomic_load_bool(&stream->muxing))
+		calldata_set_string(cd, "path", stream->path.array);
 }
 
 static void *replay_buffer_create(obs_data_t *settings, obs_output_t *output)
@@ -928,24 +899,20 @@ static void *replay_buffer_create(obs_data_t *settings, obs_output_t *output)
 	struct ffmpeg_muxer *stream = bzalloc(sizeof(*stream));
 	stream->output = output;
 
-	stream->hotkey = obs_hotkey_register_output(output, "ReplayBuffer.Save", obs_module_text("ReplayBuffer.Save"),
-						    replay_buffer_hotkey, stream);
-
 	proc_handler_t *ph = obs_output_get_proc_handler(output);
 	proc_handler_add(ph, "void save()", save_replay_proc, stream);
 	proc_handler_add(ph, "void get_last_file(out string path)", get_last_file, stream);
+	proc_handler_add(ph, "void get_last_replay(out string path)", get_last_replay, stream);
 
 	signal_handler_t *sh = obs_output_get_signal_handler(output);
 	signal_handler_add(sh, "void saved()");
+	signal_handler_add(sh, "void saving(ptr output)");
 
 	return stream;
 }
 
 static void replay_buffer_destroy(void *data)
 {
-	struct ffmpeg_muxer *stream = data;
-	if (stream->hotkey)
-		obs_hotkey_unregister(stream->hotkey);
 	ffmpeg_mux_destroy(data);
 }
 
@@ -1172,7 +1139,13 @@ static void replay_buffer_save(struct ffmpeg_muxer *stream)
 			      audio_dts_offsets);
 	}
 
-	generate_filename(stream, &stream->path, true);
+	calldata_t cd = {0};
+	calldata_set_ptr(&cd, "output", stream->output);
+	signal_handler_t *sh = obs_output_get_signal_handler(stream->output);
+	signal_handler_signal(sh, "saving", &cd);
+	calldata_free(&cd);
+
+	generate_filename(stream, &stream->path, false);
 
 	os_atomic_set_bool(&stream->muxing, true);
 	stream->mux_thread_joinable = pthread_create(&stream->mux_thread, NULL, replay_buffer_mux_thread, stream) == 0;

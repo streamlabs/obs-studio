@@ -39,6 +39,19 @@ Quick Links
 
 - Bug Tracker: https://github.com/obsproject/obs-studio/issues
 
+Windows x64 builds
+------------------
+
+Use Visual Studio 2026 with the MSVC v143 14.44 x64/x86 build tools, the
+matching 14.44 ATL headers and Windows SDK 10.0.26100.0. The x64 preset
+also selects v143 for the 32-bit capture helpers. If switching from v145,
+move both ``build_x64`` and ``build_x86`` aside before configuring.
+
+OBS builds the CEF wrapper from the bundled SDK. With Quick Sync enabled,
+CMake also fetches the Intel oneVPL 2.14 dispatcher sources pinned by
+``obs-deps`` and builds them with the same toolset. For an offline configure,
+set ``FETCHCONTENT_SOURCE_DIR_LIBVPL`` to the extracted oneVPL source tree.
+
 Native Tests
 ------------
 
@@ -83,7 +96,10 @@ Contributing
 
 - If you wish to contribute code to the project, please make sure to
   read the coding and commit guidelines:
-  https://github.com/obsproject/obs-studio/blob/master/CONTRIBUTING.rst
+  https://github.com/obsproject/obs-studio/blob/master/CONTRIBUTING.md
+  
+- Code for the project follows the code style guidelines, located
+  here: https://github.com/obsproject/obs-studio/blob/master/CODESTYLE.md
 
 - Developer/API documentation can be found here:
   https://obsproject.com/docs

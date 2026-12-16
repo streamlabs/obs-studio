@@ -629,7 +629,7 @@ void mp_media_next_video(mp_media_t *m, bool preload)
 			current_frame->trc = VIDEO_TRC_DEFAULT;
 		}
 
-		if (!m->is_local_file && !d->got_first_keyframe) {
+		if (!m->seekable && !d->got_first_keyframe) {
 			if (!(f->flags & AV_FRAME_FLAG_KEY))
 				return;
 
@@ -737,19 +737,19 @@ static void seek_to(mp_media_t *m, int64_t pos)
 				      ? av_rescale_q(seek_pos, AV_TIME_BASE_Q, stream->time_base)
 				      : seek_pos;
 
-	if (m->is_local_file) {
+	if (m->seekable) {
 		int ret = av_seek_frame(m->fmt, 0, seek_target, seek_flags);
 		if (ret < 0) {
 			blog(LOG_WARNING, "MP: Failed to seek: %s", av_err2str(ret));
 		}
 	}
 
-	if (m->has_video && m->is_local_file) {
+	if (m->has_video && m->seekable) {
 		mp_decode_flush(&m->v);
 		if (m->seek_next_ts && m->pause && m->v_preload_cb && mp_media_prepare_frames(m))
 			mp_media_next_video(m, true);
 	}
-	if (m->has_audio && m->is_local_file)
+	if (m->has_audio && m->seekable)
 		mp_decode_flush(&m->a);
 }
 
@@ -795,7 +795,7 @@ bool mp_media_reset(mp_media_t *m)
 
 	m->pause = false;
 
-	if (!active && m->is_local_file && m->v_preload_cb)
+	if (!active && m->seekable && m->v_preload_cb)
 		mp_media_next_video(m, true);
 	if (stopping && m->stop_cb)
 		m->stop_cb(m->opaque);
@@ -1223,11 +1223,12 @@ bool mp_media_init(mp_media_t *media, const struct mp_media_info *info)
 	media->speed = info->speed;
 	media->request_preload = info->request_preload;
 	media->is_local_file = info->is_local_file;
+	media->seekable = info->is_local_file || info->seekable;
 	media->enable_caching = info->enable_caching;
 	media->volume = info->volume;
 	da_init(media->packet_pool);
 
-	if (!info->is_local_file || media->speed < 1 || media->speed > 200)
+	if (!media->seekable || media->speed < 1 || media->speed > 200)
 		media->speed = 100;
 
 	static bool initialized = false;

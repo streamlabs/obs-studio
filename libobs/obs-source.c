@@ -96,6 +96,7 @@ static const char *source_signals[] = {
 	"void audio_balance(ptr source, in out float balance)",
 	"void audio_mixers(ptr source, in out int mixers)",
 	"void audio_monitoring(ptr source, int type)",
+	"void monitor(ptr source, bool monitor)",
 	"void audio_activate(ptr source)",
 	"void audio_deactivate(ptr source)",
 	"void filter_add(ptr source, ptr filter)",
@@ -365,10 +366,40 @@ static void obs_source_hotkey_push_to_talk(void *data, obs_hotkey_id id, obs_hot
 	source->user_push_to_talk_pressed = pressed;
 }
 
+static bool obs_source_hotkey_monitor_on(void *data, obs_hotkey_pair_id id, obs_hotkey_t *key, bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(key);
+
+	struct obs_source *source = data;
+
+	if (!pressed || obs_source_get_monitoring_enabled(source))
+		return false;
+
+	obs_source_set_monitoring_enabled(source, true);
+	return true;
+}
+
+static bool obs_source_hotkey_monitor_off(void *data, obs_hotkey_pair_id id, obs_hotkey_t *key, bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(key);
+
+	struct obs_source *source = data;
+
+	if (!pressed || !obs_source_get_monitoring_enabled(source))
+		return false;
+
+	obs_source_set_monitoring_enabled(source, false);
+	return true;
+}
+
 static void obs_source_init_audio_hotkeys(struct obs_source *source)
 {
 	if (!(source->info.output_flags & OBS_SOURCE_AUDIO) || source->info.type != OBS_SOURCE_TYPE_INPUT) {
-		source->mute_unmute_key = OBS_INVALID_HOTKEY_ID;
+		source->mute_unmute_key = OBS_INVALID_HOTKEY_PAIR_ID;
+		source->monitor_on_off_key = OBS_INVALID_HOTKEY_PAIR_ID;
+		source->push_to_mute_key = OBS_INVALID_HOTKEY_ID;
 		source->push_to_talk_key = OBS_INVALID_HOTKEY_ID;
 		return;
 	}
@@ -377,6 +408,10 @@ static void obs_source_init_audio_hotkeys(struct obs_source *source)
 								  "libobs.unmute", obs->hotkeys.unmute,
 								  obs_source_hotkey_mute, obs_source_hotkey_unmute,
 								  source, source);
+
+	source->monitor_on_off_key = obs_hotkey_pair_register_source(
+		source, "libobs.monitor-on", obs->hotkeys.monitor_on, "libobs.monitor-off", obs->hotkeys.monitor_off,
+		obs_source_hotkey_monitor_on, obs_source_hotkey_monitor_off, source, source);
 
 	source->push_to_mute_key = obs_hotkey_register_source(source, "libobs.push-to-mute", obs->hotkeys.push_to_mute,
 							      obs_source_hotkey_push_to_mute, source);
@@ -508,6 +543,7 @@ static obs_source_t *obs_source_create_internal(const char *id, const char *name
 	}
 
 	source->mute_unmute_key = OBS_INVALID_HOTKEY_PAIR_ID;
+	source->monitor_on_off_key = OBS_INVALID_HOTKEY_PAIR_ID;
 	source->push_to_mute_key = OBS_INVALID_HOTKEY_ID;
 	source->push_to_talk_key = OBS_INVALID_HOTKEY_ID;
 	source->last_obs_ver = last_obs_ver;
@@ -845,6 +881,7 @@ static void obs_source_destroy_defer(struct obs_source *source)
 	obs_hotkey_unregister(source->push_to_talk_key);
 	obs_hotkey_unregister(source->push_to_mute_key);
 	obs_hotkey_pair_unregister(source->mute_unmute_key);
+	obs_hotkey_pair_unregister(source->monitor_on_off_key);
 
 	for (i = 0; i < source->async_cache.num; i++) {
 		struct obs_source_frame *frame = source->async_cache.array[i].frame;
@@ -1290,18 +1327,24 @@ static void hide_source(obs_source_t *source)
 
 static void activate_tree(obs_source_t *parent, obs_source_t *child, void *param)
 {
-	os_atomic_inc_long(&child->activate_refs);
-
 	UNUSED_PARAMETER(parent);
-	UNUSED_PARAMETER(param);
+	enum view_type type = *(enum view_type *)param;
+	if (type == STUDIO_PREVIEW)
+		os_atomic_inc_long(&child->studio_preview_refs);
+	else if (type == MAIN_VIEW)
+		os_atomic_inc_long(&child->program_refs);
+	os_atomic_inc_long(&child->activate_refs);
 }
 
 static void deactivate_tree(obs_source_t *parent, obs_source_t *child, void *param)
 {
-	os_atomic_dec_long(&child->activate_refs);
-
 	UNUSED_PARAMETER(parent);
-	UNUSED_PARAMETER(param);
+	enum view_type type = *(enum view_type *)param;
+	if (type == MAIN_VIEW)
+		os_atomic_dec_long(&child->program_refs);
+	os_atomic_dec_long(&child->activate_refs);
+	if (type == STUDIO_PREVIEW)
+		os_atomic_dec_long(&child->studio_preview_refs);
 }
 
 static void show_tree(obs_source_t *parent, obs_source_t *child, void *param)
@@ -1328,9 +1371,9 @@ void obs_source_activate(obs_source_t *source, enum view_type type)
 	os_atomic_inc_long(&source->show_refs);
 	obs_source_enum_active_tree(source, show_tree, NULL);
 
-	if (type == MAIN_VIEW) {
-		os_atomic_inc_long(&source->activate_refs);
-		obs_source_enum_active_tree(source, activate_tree, NULL);
+	if (type == MAIN_VIEW || type == STUDIO_PREVIEW || type == BACKSTAGE_VIEW) {
+		activate_tree(NULL, source, &type);
+		obs_source_enum_active_tree(source, activate_tree, &type);
 	}
 }
 
@@ -1344,10 +1387,10 @@ void obs_source_deactivate(obs_source_t *source, enum view_type type)
 		obs_source_enum_active_tree(source, hide_tree, NULL);
 	}
 
-	if (type == MAIN_VIEW) {
+	if (type == MAIN_VIEW || type == STUDIO_PREVIEW || type == BACKSTAGE_VIEW) {
 		if (os_atomic_load_long(&source->activate_refs) > 0) {
-			os_atomic_dec_long(&source->activate_refs);
-			obs_source_enum_active_tree(source, deactivate_tree, NULL);
+			deactivate_tree(NULL, source, &type);
+			obs_source_enum_active_tree(source, deactivate_tree, &type);
 		}
 	}
 }
@@ -1726,7 +1769,7 @@ static inline bool source_muted(obs_source_t *source, uint64_t os_time)
 	bool push_to_mute_active = source->user_push_to_mute_pressed || os_time < source->push_to_mute_stop_time;
 	bool push_to_talk_active = source->user_push_to_talk_pressed || os_time < source->push_to_talk_stop_time;
 
-	return source->on_backstage || !source->enabled || source->user_muted ||
+	return source_is_backstage_media(source) || !os_atomic_load_bool(&source->enabled) || source->user_muted ||
 	       (source->push_to_mute_enabled && push_to_mute_active) ||
 	       (source->push_to_talk_enabled && !push_to_talk_active);
 }
@@ -1805,7 +1848,7 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 		source->last_sync_offset = sync_offset;
 	}
 
-	if (source->monitoring_type != OBS_MONITORING_TYPE_MONITOR_ONLY) {
+	if (!obs_monitoring_type_suppresses_output(source->monitoring_type)) {
 		if (push_back && source->audio_ts)
 			source_output_audio_push_back(source, &in, config);
 		else
@@ -2579,6 +2622,8 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 			gs_effect_set_val(max_param, frame->color_range_max, sizeof(float) * 3);
 		}
 
+		gs_load_vertexbuffer(NULL);
+		gs_load_indexbuffer(NULL);
 		gs_draw(GS_TRIS, 0, 3);
 
 		gs_technique_end_pass(tech);
@@ -3975,7 +4020,7 @@ void obs_source_show_preloaded_video(obs_source_t *source)
 	obs_leave_graphics();
 
 	pthread_mutex_lock(&source->audio_buf_mutex);
-	sys_ts = (source->monitoring_type != OBS_MONITORING_TYPE_MONITOR_ONLY) ? os_gettime_ns() : 0;
+	sys_ts = obs_monitoring_type_suppresses_output(source->monitoring_type) ? 0 : os_gettime_ns();
 	reset_audio_timing(source, source->last_frame_ts, sys_ts);
 	reset_audio_data(source, sys_ts);
 	pthread_mutex_unlock(&source->audio_buf_mutex);
@@ -4910,14 +4955,46 @@ static void check_descendant(obs_source_t *parent, obs_source_t *child, void *pa
 		info->exists = true;
 }
 
-bool obs_source_add_active_child(obs_source_t *parent, obs_source_t *child)
+static enum view_type child_view_type(const obs_source_t *parent, long index)
+{
+	long previews = os_atomic_load_long(&parent->studio_preview_refs);
+	if (index < previews)
+		return STUDIO_PREVIEW;
+	if (index - previews < os_atomic_load_long(&parent->program_refs))
+		return MAIN_VIEW;
+	return index < os_atomic_load_long(&parent->activate_refs) ? BACKSTAGE_VIEW : AUX_VIEW;
+}
+
+static void update_backstage_mute(obs_source_t *parent, obs_source_t *child, void *param)
+{
+	UNUSED_PARAMETER(parent);
+	/* Each muted parent contributes once, even when it is itself shared by multiple previews. */
+	bool mute = *(bool *)param;
+	long refs = mute ? os_atomic_inc_long(&child->backstage_mute_refs)
+			 : os_atomic_dec_long(&child->backstage_mute_refs);
+	if (refs == (mute ? 1 : 0))
+		obs_source_enum_active_sources(child, update_backstage_mute, param);
+}
+
+static void set_scene_backstage_mute(void *param, obs_scene_t *scene)
+{
+	obs_source_t *source = obs_scene_get_source(scene);
+	bool mute = *(bool *)param;
+	if (source->on_backstage != mute) {
+		source->on_backstage = mute;
+		update_backstage_mute(NULL, source, param);
+	}
+}
+
+void obs_source_set_backstage_mute(obs_source_t *source, bool mute)
+{
+	obs_scene_atomic_update(obs_scene_from_source(source), set_scene_backstage_mute, &mute);
+}
+
+bool obs_source_can_add_active_child(obs_source_t *parent, obs_source_t *child)
 {
 	struct descendant_info info = {false, parent};
 
-	if (!obs_ptr_valid(parent, "obs_source_add_active_child"))
-		return false;
-	if (!obs_ptr_valid(child, "obs_source_add_active_child"))
-		return false;
 	if (parent == child) {
 		blog(LOG_WARNING, "obs_source_add_active_child: "
 				  "parent == child");
@@ -4925,15 +5002,28 @@ bool obs_source_add_active_child(obs_source_t *parent, obs_source_t *child)
 	}
 
 	obs_source_enum_full_tree(child, check_descendant, &info);
-	if (info.exists)
+	return !info.exists;
+}
+
+void obs_source_activate_child(obs_source_t *parent, obs_source_t *child)
+{
+	bool mute = os_atomic_load_long(&parent->backstage_mute_refs) > 0;
+	if (mute)
+		update_backstage_mute(parent, child, &mute);
+	for (int i = 0; i < parent->show_refs; i++)
+		obs_source_activate(child, child_view_type(parent, i));
+}
+
+bool obs_source_add_active_child(obs_source_t *parent, obs_source_t *child)
+{
+	if (!obs_ptr_valid(parent, "obs_source_add_active_child"))
+		return false;
+	if (!obs_ptr_valid(child, "obs_source_add_active_child"))
+		return false;
+	if (!obs_source_can_add_active_child(parent, child))
 		return false;
 
-	for (int i = 0; i < parent->show_refs; i++) {
-		enum view_type type;
-		type = (i < parent->activate_refs) ? MAIN_VIEW : AUX_VIEW;
-		obs_source_activate(child, type);
-	}
-
+	obs_source_activate_child(parent, child);
 	return true;
 }
 
@@ -4944,10 +5034,11 @@ void obs_source_remove_active_child(obs_source_t *parent, obs_source_t *child)
 	if (!obs_ptr_valid(child, "obs_source_remove_active_child"))
 		return;
 
-	for (int i = 0; i < parent->show_refs; i++) {
-		enum view_type type;
-		type = (i < parent->activate_refs) ? MAIN_VIEW : AUX_VIEW;
-		obs_source_deactivate(child, type);
+	for (int i = 0; i < parent->show_refs; i++)
+		obs_source_deactivate(child, child_view_type(parent, i));
+	if (os_atomic_load_long(&parent->backstage_mute_refs) > 0) {
+		bool mute = false;
+		update_backstage_mute(parent, child, &mute);
 	}
 }
 
@@ -5147,7 +5238,7 @@ void obs_source_inc_showing(obs_source_t *source)
 void obs_source_inc_active(obs_source_t *source)
 {
 	if (obs_source_valid(source, "obs_source_inc_active"))
-		obs_source_activate(source, MAIN_VIEW);
+		obs_source_activate(source, BACKSTAGE_VIEW);
 }
 
 void obs_source_dec_showing(obs_source_t *source)
@@ -5159,7 +5250,7 @@ void obs_source_dec_showing(obs_source_t *source)
 void obs_source_dec_active(obs_source_t *source)
 {
 	if (obs_source_valid(source, "obs_source_dec_active"))
-		obs_source_deactivate(source, MAIN_VIEW);
+		obs_source_deactivate(source, BACKSTAGE_VIEW);
 }
 
 void obs_source_enum_filters(obs_source_t *source, obs_source_enum_proc_t callback, void *param)
@@ -5220,7 +5311,7 @@ size_t obs_source_filter_count(const obs_source_t *source)
 
 bool obs_source_enabled(const obs_source_t *source)
 {
-	return obs_source_valid(source, "obs_source_enabled") ? source->enabled : false;
+	return obs_source_valid(source, "obs_source_enabled") && os_atomic_load_bool(&source->enabled);
 }
 
 void obs_source_set_enabled(obs_source_t *source, bool enabled)
@@ -5231,7 +5322,7 @@ void obs_source_set_enabled(obs_source_t *source, bool enabled)
 	if (!obs_source_valid(source, "obs_source_set_enabled"))
 		return;
 
-	source->enabled = enabled;
+	os_atomic_store_bool(&source->enabled, enabled);
 
 	calldata_init_fixed(&data, stack, sizeof(stack));
 	calldata_set_ptr(&data, "source", source);
@@ -5419,7 +5510,8 @@ static float get_source_volume(obs_source_t *source, uint64_t os_time)
 	bool push_to_mute_active = source->push_to_mute_pressed || os_time < source->push_to_mute_stop_time;
 	bool push_to_talk_active = source->push_to_talk_pressed || os_time < source->push_to_talk_stop_time;
 
-	bool muted = !source->enabled || source->muted || (source->push_to_mute_enabled && push_to_mute_active) ||
+	bool muted = !os_atomic_load_bool(&source->enabled) || source->muted ||
+		     (source->push_to_mute_enabled && push_to_mute_active) ||
 		     (source->push_to_talk_enabled && !push_to_talk_active);
 
 	if (muted || close_float(source->volume, 0.0f, 0.0001f))
@@ -5847,37 +5939,70 @@ void obs_source_remove_audio_capture_callback(obs_source_t *source, obs_source_a
 	pthread_mutex_unlock(&source->audio_cb_mutex);
 }
 
-void obs_source_set_monitoring_type(obs_source_t *source, enum obs_monitoring_type type)
+bool obs_monitoring_type_suppresses_output(enum obs_monitoring_type type)
 {
+	return type == OBS_MONITORING_TYPE_MONITOR_ONLY || type == OBS_MONITORING_TYPE_MONITOR_ONLY_DISABLED;
+}
+
+static void set_source_monitoring_type(obs_source_t *source, enum obs_monitoring_type type)
+{
+	if (source->monitoring_type == type) {
+		return;
+	}
+
+	bool was_on = monitoring_type_enabled(source->monitoring_type);
+	bool enabled = monitoring_type_enabled(type);
 	struct calldata data;
 	uint8_t stack[128];
-	bool was_on;
-	bool now_on;
-
-	if (!obs_source_valid(source, "obs_source_set_monitoring_type"))
-		return;
-	if (source->monitoring_type == type)
-		return;
 
 	calldata_init_fixed(&data, stack, sizeof(stack));
 	calldata_set_ptr(&data, "source", source);
 	calldata_set_int(&data, "type", type);
-
 	signal_handler_signal(source->context.signals, "audio_monitoring", &data);
 
-	was_on = source->monitoring_type != OBS_MONITORING_TYPE_NONE;
-	now_on = type != OBS_MONITORING_TYPE_NONE;
+	if (was_on != enabled) {
+		calldata_init_fixed(&data, stack, sizeof(stack));
+		calldata_set_ptr(&data, "source", source);
+		calldata_set_bool(&data, "monitor", enabled);
+		signal_handler_signal(source->context.signals, "monitor", &data);
+	}
 
-	if (was_on != now_on) {
-		if (!was_on) {
+	source->monitoring_type = type;
+	if (was_on != enabled) {
+		if (enabled) {
 			source->monitor = audio_monitor_create(source);
 		} else {
 			audio_monitor_destroy(source->monitor);
 			source->monitor = NULL;
 		}
 	}
+}
 
-	source->monitoring_type = type;
+void obs_source_set_monitoring_enabled(obs_source_t *source, bool enabled)
+{
+	if (!obs_source_valid(source, "obs_source_set_monitoring_enabled")) {
+		return;
+	}
+	enum obs_monitoring_type type;
+	if (obs_monitoring_type_suppresses_output(source->monitoring_type))
+		type = enabled ? OBS_MONITORING_TYPE_MONITOR_ONLY : OBS_MONITORING_TYPE_MONITOR_ONLY_DISABLED;
+	else
+		type = enabled ? OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT : OBS_MONITORING_TYPE_NONE;
+	set_source_monitoring_type(source, type);
+}
+
+bool obs_source_get_monitoring_enabled(const obs_source_t *source)
+{
+	return obs_source_valid(source, "obs_source_get_monitoring_enabled") &&
+	       monitoring_type_enabled(source->monitoring_type);
+}
+
+void obs_source_set_monitoring_type(obs_source_t *source, enum obs_monitoring_type type)
+{
+	if (!obs_source_valid(source, "obs_source_set_monitoring_type")) {
+		return;
+	}
+	set_source_monitoring_type(source, type);
 }
 
 enum obs_monitoring_type obs_source_get_monitoring_type(const obs_source_t *source)
@@ -5997,6 +6122,24 @@ enum obs_icon_type obs_source_get_icon_type(const char *id)
 {
 	const struct obs_source_info *info = get_source_info(id);
 	return (info) ? info->icon_type : OBS_ICON_TYPE_UNKNOWN;
+}
+
+const char *obs_source_get_dark_icon(const char *id)
+{
+	if (obs_source_get_icon_type(id) != OBS_ICON_TYPE_CUSTOM)
+		return NULL;
+
+	const struct obs_source_info *info = get_source_info(id);
+	return (info && info->get_dark_icon) ? info->get_dark_icon(info->type_data) : NULL;
+}
+
+const char *obs_source_get_light_icon(const char *id)
+{
+	if (obs_source_get_icon_type(id) != OBS_ICON_TYPE_CUSTOM)
+		return NULL;
+
+	const struct obs_source_info *info = get_source_info(id);
+	return (info && info->get_light_icon) ? info->get_light_icon(info->type_data) : NULL;
 }
 
 void obs_source_media_play_pause(obs_source_t *source, bool pause)

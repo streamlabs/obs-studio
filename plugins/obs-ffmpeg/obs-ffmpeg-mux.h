@@ -63,7 +63,6 @@ struct ffmpeg_muxer {
 
 	bool is_network;
 	bool split_file;
-	bool allow_overwrite;
 };
 
 bool stopping(struct ffmpeg_muxer *stream);

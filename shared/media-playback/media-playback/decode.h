@@ -69,6 +69,7 @@ struct mp_decode {
 	struct deque packets;
 };
 
+extern int mp_open_decoder(struct mp_decode *decode, bool hw, int (*try_open)(struct mp_decode *, bool));
 extern bool mp_decode_init(struct mp_media *media, enum AVMediaType type, bool hw);
 extern void mp_decode_free(struct mp_decode *decode);
 

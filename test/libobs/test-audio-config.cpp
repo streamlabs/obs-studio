@@ -13,6 +13,8 @@
 #include <thread>
 #include <vector>
 
+extern "C" bool test_source_active_for_monitoring(const obs_source_t *source);
+
 namespace {
 
 using namespace std::chrono_literals;
@@ -35,17 +37,18 @@ struct ConfigState {
 struct ObsShutdownGuard {
 	~ObsShutdownGuard()
 	{
-		if (obs_initialized())
+		if (obs_initialized()) {
 			obs_shutdown();
+		}
 	}
 };
 
 using Source = std::unique_ptr<obs_source_t, decltype(&obs_source_release)>;
 
-void register_audio_source()
+void register_audio_source(const char *id = "audio-config-test-input")
 {
 	obs_source_info info{};
-	info.id = "audio-config-test-input";
+	info.id = id;
 	info.type = OBS_SOURCE_TYPE_INPUT;
 	info.output_flags = OBS_SOURCE_AUDIO;
 	info.get_name = [](void *) {
@@ -99,8 +102,9 @@ void submit_audio(obs_source_t *source, uint32_t rate, bool packed = false)
 	obs_source_audio audio{};
 	audio.data[0] = packed ? reinterpret_cast<const uint8_t *>(interleaved.data())
 			       : reinterpret_cast<const uint8_t *>(left.data());
-	if (!packed)
+	if (!packed) {
 		audio.data[1] = reinterpret_cast<const uint8_t *>(right.data());
+	}
 	audio.frames = rate / 100;
 	audio.speakers = SPEAKERS_STEREO;
 	audio.format = packed ? AUDIO_FORMAT_16BIT : AUDIO_FORMAT_FLOAT_PLANAR;
@@ -184,14 +188,16 @@ TEST_CASE("Audio configuration readers observe complete tuples during publicatio
 	std::array<std::thread, 3> readers;
 	for (auto &reader : readers) {
 		reader = std::thread([&] {
-			while (!start.load())
+			while (!start.load()) {
 				std::this_thread::yield();
+			}
 			for (size_t i = 0; i < 20000; ++i) {
 				audio_output_config result = surround;
 				const bool available = audio_output_config_get(&config.state, &result);
 				if (available ? (!same_config(result, stereo) && !same_config(result, surround))
-					      : !same_config(result, {}))
+					      : !same_config(result, {})) {
 					valid = false;
+				}
 			}
 		});
 	}
@@ -201,8 +207,9 @@ TEST_CASE("Audio configuration readers observe complete tuples during publicatio
 		audio_output_config_set(&config.state, nullptr);
 		audio_output_config_set(&config.state, &surround);
 	}
-	for (auto &reader : readers)
+	for (auto &reader : readers) {
 		reader.join();
+	}
 	CHECK(valid.load());
 }
 
@@ -245,6 +252,247 @@ TEST_CASE("Audio configuration follows source resets and recovers after output i
 	submit_audio(source.get(), 48000);
 	REQUIRE(capture.calls == before + 1);
 	capture.check(480, 0.375f, 0.375f);
+}
+
+TEST_CASE("Monitoring silences backstage media but still plays muted sources", "[core][audio][monitoring]")
+{
+	ObsShutdownGuard shutdown;
+	REQUIRE(obs_startup("en-US", nullptr, nullptr));
+	const obs_audio_info info{48000, SPEAKERS_STEREO};
+	REQUIRE(obs_reset_audio(&info));
+	register_audio_source("ffmpeg_source");
+
+	struct Playback {
+		size_t captured = 0;
+		size_t monitored = 0;
+		bool muted = false;
+	} playback;
+	auto receive = [](void *param, obs_source_t *source, const audio_data *data, bool muted) {
+		auto &state = *static_cast<Playback *>(param);
+		state.captured += data->frames;
+		state.muted = muted;
+		if (test_source_active_for_monitoring(source)) {
+			state.monitored += data->frames;
+		}
+	};
+	Source media(obs_source_create_private("ffmpeg_source", "preview media", nullptr), obs_source_release);
+	REQUIRE(media);
+	using Scene = std::unique_ptr<obs_scene_t, decltype(&obs_scene_release)>;
+	Scene scene(obs_scene_create_private("preview"), obs_scene_release);
+	REQUIRE(scene);
+	auto *preview = obs_scene_get_source(scene.get());
+	obs_source_add_audio_capture_callback(media.get(), receive, &playback);
+	REQUIRE(obs_scene_add(scene.get(), media.get()));
+	obs_source_inc_active(preview);
+
+	const auto check_playback = [&](bool muted, bool audible) {
+		playback = {};
+		submit_audio(media.get(), 48000);
+		CHECK(playback.captured == 480);
+		CHECK(playback.muted == muted);
+		CHECK(playback.monitored == (audible ? 480 : 0));
+	};
+	check_playback(false, true);
+	obs_source_set_enabled(media.get(), false);
+	check_playback(true, false);
+	obs_source_set_enabled(media.get(), true);
+	check_playback(false, true);
+	obs_source_set_muted(media.get(), true);
+	check_playback(true, true);
+	obs_activate_videos_on_backstage(preview);
+	check_playback(true, false);
+	obs_source_set_muted(media.get(), false);
+	check_playback(true, false);
+
+	Scene other(obs_scene_create_private("another preview"), obs_scene_release);
+	REQUIRE(other);
+	auto *other_source = obs_scene_get_source(other.get());
+	obs_activate_videos_on_backstage(other_source);
+	REQUIRE(obs_scene_add(other.get(), media.get()));
+	obs_source_inc_active(other_source);
+	obs_deactivate_videos_on_backstage(preview);
+	check_playback(true, false);
+	obs_deactivate_videos_on_backstage(other_source);
+	check_playback(false, true);
+	obs_source_dec_active(other_source);
+
+	obs_activate_videos_on_backstage(preview);
+	Source removed(obs_source_create_private("ffmpeg_source", "removed during preview", nullptr),
+		       obs_source_release);
+	REQUIRE(removed);
+	auto *item = obs_scene_add(scene.get(), removed.get());
+	REQUIRE(item);
+	CHECK_FALSE(test_source_active_for_monitoring(removed.get()));
+	obs_sceneitem_remove(item);
+	obs_source_inc_active(removed.get());
+	CHECK(test_source_active_for_monitoring(removed.get()));
+	obs_source_dec_active(removed.get());
+
+	obs_deactivate_videos_on_backstage(preview);
+	check_playback(false, true);
+
+	Source added(obs_source_create_private("ffmpeg_source", "added after preview", nullptr), obs_source_release);
+	REQUIRE(added);
+	REQUIRE(obs_scene_add(scene.get(), added.get()));
+	CHECK(test_source_active_for_monitoring(added.get()));
+	obs_source_dec_active(preview);
+	check_playback(false, false);
+	obs_source_remove_audio_capture_callback(media.get(), receive, &playback);
+}
+
+TEST_CASE("Monitoring modes survive save and reload independently of mute and tracks", "[core][audio][monitoring]")
+{
+	ObsShutdownGuard shutdown;
+	REQUIRE(obs_startup("en-US", nullptr, nullptr));
+	register_audio_source();
+	const obs_audio_info info{48000, SPEAKERS_STEREO};
+	REQUIRE(obs_reset_audio(&info));
+	for (auto mode :
+	     {OBS_MONITORING_TYPE_NONE, OBS_MONITORING_TYPE_MONITOR_ONLY, OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT}) {
+		for (bool muted : {false, true}) {
+			CAPTURE(mode, muted);
+			Source source(obs_source_create("audio-config-test-input", "monitoring test", nullptr, nullptr),
+				      obs_source_release);
+			REQUIRE(source);
+			obs_source_set_muted(source.get(), muted);
+			obs_source_set_audio_mixers(source.get(), 0x15);
+			obs_source_set_monitoring_type(source.get(), mode);
+			CHECK(obs_source_get_monitoring_enabled(source.get()) == (mode != OBS_MONITORING_TYPE_NONE));
+			CHECK(obs_source_muted(source.get()) == muted);
+			CHECK(obs_source_get_audio_mixers(source.get()) == 0x15);
+			std::unique_ptr<obs_data_t, decltype(&obs_data_release)> saved(obs_save_source(source.get()),
+										       obs_data_release);
+			REQUIRE(saved);
+			source.reset();
+			Source restored(obs_load_source(saved.get()), obs_source_release);
+			REQUIRE(restored);
+			CHECK(obs_source_get_monitoring_type(restored.get()) == mode);
+			CHECK(obs_source_get_monitoring_enabled(restored.get()) == (mode != OBS_MONITORING_TYPE_NONE));
+			CHECK(obs_source_muted(restored.get()) == muted);
+			CHECK(obs_source_get_audio_mixers(restored.get()) == 0x15);
+		}
+	}
+}
+
+TEST_CASE("Boolean monitoring API preserves monitor-only mode and reports mode changes", "[core][audio][monitoring]")
+{
+	ObsShutdownGuard shutdown;
+	REQUIRE(obs_startup("en-US", nullptr, nullptr));
+	register_audio_source();
+	const obs_audio_info info{48000, SPEAKERS_STEREO};
+	REQUIRE(obs_reset_audio(&info));
+	std::vector<int64_t> modes;
+	std::vector<bool> enabled;
+	Source source(obs_source_create_private("audio-config-test-input", "monitoring test", nullptr),
+		      obs_source_release);
+	REQUIRE(source);
+	const uint32_t original_mixers = obs_source_get_audio_mixers(source.get());
+	auto *signals = obs_source_get_signal_handler(source.get());
+	signal_handler_connect(
+		signals, "audio_monitoring",
+		[](void *param, calldata_t *data) {
+			static_cast<std::vector<int64_t> *>(param)->push_back(calldata_int(data, "type"));
+		},
+		&modes);
+	signal_handler_connect(
+		signals, "monitor",
+		[](void *param, calldata_t *data) {
+			static_cast<std::vector<bool> *>(param)->push_back(calldata_bool(data, "monitor"));
+		},
+		&enabled);
+	obs_source_set_monitoring_type(source.get(), OBS_MONITORING_TYPE_MONITOR_ONLY);
+	obs_source_set_monitoring_enabled(source.get(), true);
+	CHECK(obs_source_get_monitoring_type(source.get()) == OBS_MONITORING_TYPE_MONITOR_ONLY);
+	obs_source_set_monitoring_type(source.get(), OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
+	obs_source_set_monitoring_enabled(source.get(), false);
+	obs_source_set_monitoring_enabled(source.get(), true);
+	CHECK(obs_source_get_monitoring_type(source.get()) == OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
+	CHECK(modes == std::vector<int64_t>{OBS_MONITORING_TYPE_MONITOR_ONLY, OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT,
+					    OBS_MONITORING_TYPE_NONE, OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT});
+	CHECK(enabled == std::vector<bool>{true, false, true});
+	CHECK_FALSE(obs_source_muted(source.get()));
+	CHECK(obs_source_get_audio_mixers(source.get()) == original_mixers);
+}
+
+TEST_CASE("Disabled monitor-only routing survives save and reload", "[core][audio][monitoring]")
+{
+	ObsShutdownGuard shutdown;
+	REQUIRE(obs_startup("en-US", nullptr, nullptr));
+	register_audio_source();
+	const obs_audio_info info{48000, SPEAKERS_STEREO};
+	REQUIRE(obs_reset_audio(&info));
+	Source source(obs_source_create("audio-config-test-input", "monitor-only persistence", nullptr, nullptr),
+		      obs_source_release);
+	REQUIRE(source);
+	obs_source_set_audio_mixers(source.get(), 0x15);
+	obs_source_set_monitoring_type(source.get(), OBS_MONITORING_TYPE_MONITOR_ONLY);
+	obs_source_set_monitoring_enabled(source.get(), false);
+	std::unique_ptr<obs_data_t, decltype(&obs_data_release)> saved(obs_save_source(source.get()), obs_data_release);
+	REQUIRE(saved);
+	CHECK(obs_data_get_int(saved.get(), "monitoring_type") == OBS_MONITORING_TYPE_MONITOR_ONLY);
+	CHECK(obs_data_has_user_value(saved.get(), "monitoring_enabled"));
+	CHECK_FALSE(obs_data_get_bool(saved.get(), "monitoring_enabled"));
+
+	source.reset();
+	source.reset(obs_load_source(saved.get()));
+	REQUIRE(source);
+	CHECK(obs_source_get_monitoring_type(source.get()) == OBS_MONITORING_TYPE_MONITOR_ONLY_DISABLED);
+	CHECK_FALSE(obs_source_get_monitoring_enabled(source.get()));
+	CHECK_FALSE(obs_source_muted(source.get()));
+	CHECK(obs_source_get_audio_mixers(source.get()) == 0x15);
+	obs_source_set_monitoring_enabled(source.get(), true);
+	CHECK(obs_source_get_monitoring_type(source.get()) == OBS_MONITORING_TYPE_MONITOR_ONLY);
+
+	source.reset();
+	obs_data_erase(saved.get(), "monitoring_enabled");
+	source.reset(obs_load_source(saved.get()));
+	REQUIRE(source);
+	CHECK(obs_source_get_monitoring_type(source.get()) == OBS_MONITORING_TYPE_MONITOR_ONLY);
+	CHECK(obs_source_get_monitoring_enabled(source.get()));
+}
+
+TEST_CASE("Audio tasks allow another thread to queue work while a task is running", "[core][audio][tasks]")
+{
+	struct TaskGate {
+		std::mutex mutex;
+		std::condition_variable cv;
+		bool entered = false;
+		bool queued = false;
+		bool completed = false;
+		bool timed_out = false;
+	} gate;
+	ObsShutdownGuard shutdown;
+	REQUIRE(obs_startup("en-US", nullptr, nullptr));
+	const obs_audio_info info{48000, SPEAKERS_STEREO};
+	REQUIRE(obs_reset_audio(&info));
+	obs_queue_task(
+		OBS_TASK_AUDIO,
+		[](void *param) {
+			auto &gate = *static_cast<TaskGate *>(param);
+			std::unique_lock lock(gate.mutex);
+			gate.entered = true;
+			gate.cv.notify_all();
+			gate.timed_out = !gate.cv.wait_for(lock, 2s, [&] { return gate.queued; });
+		},
+		&gate, false);
+	{
+		std::unique_lock lock(gate.mutex);
+		REQUIRE(gate.cv.wait_for(lock, 2s, [&] { return gate.entered; }));
+	}
+	obs_queue_task(
+		OBS_TASK_AUDIO,
+		[](void *param) {
+			auto &gate = *static_cast<TaskGate *>(param);
+			std::lock_guard lock(gate.mutex);
+			gate.completed = true;
+			gate.cv.notify_all();
+		},
+		&gate, false);
+	std::unique_lock lock(gate.mutex);
+	gate.queued = true;
+	gate.cv.notify_all();
+	REQUIRE(gate.cv.wait_for(lock, 2s, [&] { return gate.completed; }));
+	CHECK_FALSE(gate.timed_out);
 }
 
 TEST_CASE("Audio configuration keeps an in-flight source submission valid after its output closes",
@@ -372,8 +620,9 @@ TEST_CASE("Audio configuration lets a source submit while the video mixes mutex 
 	// Always release the holder before joining, including when the producer regresses to using mixes_mutex.
 	gate.release();
 	holder.join();
-	if (producer.joinable())
+	if (producer.joinable()) {
 		producer.join();
+	}
 	REQUIRE(entered);
 	CHECK_FALSE(gate.timed_out);
 	CHECK(completed_while_locked);
