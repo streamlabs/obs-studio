@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <inttypes.h>
 #include <locale.h>
+#include <sys/stat.h>
 #include "c99defs.h"
 #include "platform.h"
 #include "bmem.h"
@@ -78,7 +79,17 @@ FILE *os_fopen_write_nofollow(const char *path)
 
 int os_check_path_safe(const char *path)
 {
-	return path && *path ? 0 : EINVAL;
+	struct stat st;
+
+	if (!path || !*path)
+		return EINVAL;
+	// stat follows symbolic links
+	if (stat(path, &st) != 0) {
+		if (errno == ENOENT || errno == ENOTDIR || errno == EACCES)
+			return errno;
+		return EINVAL;
+	}
+	return S_ISDIR(st.st_mode) ? 0 : ENOTDIR;
 }
 #endif
 

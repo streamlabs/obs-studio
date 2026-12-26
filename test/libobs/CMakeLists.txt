@@ -17,6 +17,7 @@ include(Catch)
 add_executable(
   libobs_unit_tests
   test-basic-lifecycle.cpp
+  test-properties.cpp
   test-capture-status.cpp
   test-audio-config.cpp
   test-audio-routing.cpp
@@ -125,6 +126,7 @@ if(OS_WINDOWS)
     )
   endif()
 else()
+  target_sources(libobs_unit_tests PRIVATE test-file-opening-posix.cpp)
   add_dependencies(libobs_unit_tests OBS::libobs-opengl)
   target_compile_definitions(
     libobs_unit_tests
