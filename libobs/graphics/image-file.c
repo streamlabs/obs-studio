@@ -215,8 +215,7 @@ not_animated:
 	return is_animated_gif;
 }
 
-static void gs_image_file_ex_init_internal(gs_image_file_ex_t *image, const char *file, uint64_t *mem_usage,
-					   enum gs_color_space *space, enum gs_image_alpha_mode alpha_mode)
+void gs_image_file_ex_init(gs_image_file_ex_t *image, const char *file, enum gs_image_alpha_mode alpha_mode)
 {
 	size_t len;
 
@@ -235,29 +234,20 @@ static void gs_image_file_ex_init_internal(gs_image_file_ex_t *image, const char
 	len = strlen(file);
 
 	if (len > 4 && astrcmpi(file + len - 4, ".gif") == 0) {
-		if (init_animated_gif(image, file, mem_usage, alpha_mode)) {
+		if (init_animated_gif(image, file, &image->mem_usage, alpha_mode)) {
 			return;
 		}
 	}
 
 	image->texture_data =
-		gs_create_texture_file_data3(file, alpha_mode, &image->format, &image->cx, &image->cy, space);
-
-	if (mem_usage) {
-		*mem_usage += image->cx * image->cy * gs_get_format_bpp(image->format) / 8;
-	}
+		gs_create_texture_file_data3(file, alpha_mode, &image->format, &image->cx, &image->cy, &image->space);
+	image->mem_usage += image->cx * image->cy * gs_get_format_bpp(image->format) / 8;
 
 	image->loaded = !!image->texture_data;
 	if (!image->loaded) {
 		blog(LOG_WARNING, "Failed to load file '%s'", file);
 		gs_image_file_ex_free(image);
 	}
-}
-
-void gs_image_file_ex_init(gs_image_file_ex_t *image, const char *file, enum gs_image_alpha_mode alpha_mode)
-{
-	enum gs_color_space unused;
-	gs_image_file_ex_init_internal(image, file, &image->mem_usage, &unused, alpha_mode);
 }
 
 void gs_image_file_ex_free(gs_image_file_ex_t *image)
