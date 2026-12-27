@@ -2,8 +2,6 @@ cmake_minimum_required(VERSION 3.28...3.30)
 
 add_executable(obs-qsv-test)
 
-find_package(VPL 2.9 REQUIRED)
-
 target_sources(obs-qsv-test PRIVATE obs-qsv-test.cpp)
 
 target_compile_definitions(obs-qsv-test PRIVATE "$<$<BOOL:${ENABLE_HEVC}>:ENABLE_HEVC>")

@@ -140,6 +140,8 @@ struct obs_module {
 	DARRAY(char *) outputs;
 	DARRAY(char *) encoders;
 	DARRAY(char *) services;
+
+	enum obs_runtime_module_type module_type;
 };
 
 struct obs_disabled_module {
@@ -161,6 +163,7 @@ extern void free_module(struct obs_module *mod);
 struct obs_module_path {
 	char *bin;
 	char *data;
+	enum obs_runtime_module_type type;
 };
 
 static inline void free_module_path(struct obs_module_path *omp)
@@ -278,6 +281,8 @@ enum view_type {
 	INVALID_VIEW,
 	MAIN_VIEW,
 	AUX_VIEW,
+	STUDIO_PREVIEW,
+	BACKSTAGE_VIEW,
 };
 
 struct obs_view {
@@ -416,6 +421,8 @@ extern struct obs_core_video_mix *obs_create_video_mix_internal(const struct obs
 								enum obs_core_video_mix_kind kind);
 extern void obs_free_video_mix(struct obs_core_video_mix *video);
 extern void obs_encoder_release_video_mix_references(struct obs_core_video_mix *mix);
+extern bool obs_encoder_mix_is_derived_from(const struct obs_core_video_mix *mix,
+					    const struct obs_core_video_mix *source);
 /* Returns a published mix for video. The caller must hold mixes_mutex. */
 extern struct obs_core_video_mix *get_mix_for_video_locked(video_t *video);
 extern bool obs_video_info_add_sceneitem_ref(struct obs_video_info *ovi);
@@ -626,6 +633,8 @@ struct obs_core_hotkeys {
 	char *push_to_talk;
 	char *sceneitem_show;
 	char *sceneitem_hide;
+	char *monitor_on;
+	char *monitor_off;
 };
 
 typedef DARRAY(struct obs_source_info) obs_source_info_array_t;
@@ -637,7 +646,6 @@ struct obs_core {
 	DARRAY(struct obs_module_path) module_paths;
 	DARRAY(char *) safe_modules;
 	DARRAY(char *) disabled_modules;
-	DARRAY(char *) core_modules;
 
 	obs_source_info_array_t source_types;
 	obs_source_info_array_t input_types;
@@ -679,6 +687,8 @@ struct obs_core {
 	os_task_queue_t *destruction_task_thread;
 
 	obs_task_handler_t ui_task_handler;
+
+	bool core_modules_loaded;
 };
 
 extern struct obs_core *obs;
@@ -852,6 +862,7 @@ extern obs_canvas_t *obs_create_main_canvas(void);
 extern void obs_canvas_destroy(obs_canvas_t *canvas);
 extern void obs_canvas_clear_mix(obs_canvas_t *canvas);
 extern void obs_free_canvas_mixes(void);
+extern bool obs_canvas_has_valid_video_info(obs_canvas_t *canvas);
 extern bool obs_canvas_reset_video_internal(obs_canvas_t *canvas, struct obs_video_info *ovi);
 extern void obs_canvas_insert_source(obs_canvas_t *canvas, obs_source_t *source);
 extern void obs_canvas_remove_source(obs_source_t *source);
@@ -1112,6 +1123,7 @@ struct obs_source {
 	/* audio monitoring */
 	struct audio_monitor *monitor;
 	enum obs_monitoring_type monitoring_type;
+	obs_hotkey_pair_id monitor_on_off_key;
 
 	/* media action queue */
 	DARRAY(struct media_action) media_actions;
@@ -1122,7 +1134,30 @@ struct obs_source {
 
 	/* canvas this source belongs to (only used for scenes) */
 	obs_weak_canvas_t *canvas;
+
+	volatile long studio_preview_refs;
+	volatile long program_refs;
+	volatile long backstage_mute_refs;
 };
+
+static inline bool monitoring_type_enabled(enum obs_monitoring_type type)
+{
+	return type == OBS_MONITORING_TYPE_MONITOR_ONLY || type == OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT;
+}
+
+static inline bool source_is_backstage_media(const obs_source_t *source)
+{
+	/* A projector or virtual camera keeps the preview active without putting it on program. */
+	return (os_atomic_load_long(&source->studio_preview_refs) ||
+		os_atomic_load_long(&source->backstage_mute_refs)) &&
+	       !os_atomic_load_long(&source->program_refs) && strcmp(source->info.id, "ffmpeg_source") == 0;
+}
+
+static inline bool source_active_for_monitoring(const obs_source_t *source)
+{
+	return os_atomic_load_bool(&source->enabled) && os_atomic_load_long(&source->activate_refs) > 0 &&
+	       !source_is_backstage_media(source);
+}
 
 extern void set_source_audio_output_buf_size(struct obs_source *source, size_t canvases);
 extern float *get_source_audio_output_buf(const struct obs_source *source, size_t canvas_idx, size_t mix_idx,
@@ -1253,6 +1288,9 @@ static inline enum gs_color_space convert_video_space(enum video_format format, 
 extern void obs_source_set_texcoords_centered(obs_source_t *source, bool centered);
 extern void obs_source_activate(obs_source_t *source, enum view_type type);
 extern void obs_source_deactivate(obs_source_t *source, enum view_type type);
+extern bool obs_source_can_add_active_child(obs_source_t *parent, obs_source_t *child);
+extern void obs_source_activate_child(obs_source_t *parent, obs_source_t *child);
+extern void obs_source_set_backstage_mute(obs_source_t *source, bool mute);
 extern void obs_source_video_tick(obs_source_t *source, float seconds);
 extern float obs_source_get_target_volume(obs_source_t *source, obs_source_t *target);
 extern uint64_t obs_source_get_last_async_ts(const obs_source_t *source);
@@ -1482,6 +1520,14 @@ struct obs_encoder_group {
 
 	uint32_t num_encoders_started;
 	uint64_t start_timestamp;
+
+	uint64_t frame_rate_divisors_lcm;
+
+	uint64_t reconfigure_request;
+	int64_t next_pts;
+	uint32_t encoders_updated_next_pts;
+	uint32_t encoders_reconfigured;
+	bool reconfigure_again;
 };
 
 struct obs_encoder {
@@ -1534,6 +1580,7 @@ struct obs_encoder {
 	// the total frame count at the time the encoder was started
 	uint32_t frame_rate_divisor;
 	uint32_t frame_rate_divisor_counter; // only used for GPU encoders
+	bool timing_error_pending;
 	video_t *fps_override;
 
 	// Number of frames successfully encoded
@@ -1560,6 +1607,8 @@ struct obs_encoder {
 
 	/* track encoders that are part of a gop-aligned multi track group */
 	struct obs_encoder_group *encoder_group;
+	uint64_t last_reconfigure_request;
+	uint64_t last_handled_reconfigure_request;
 
 	pthread_mutex_t outputs_mutex;
 	DARRAY(obs_output_t *) outputs;

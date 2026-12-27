@@ -43,7 +43,6 @@ enum video_info_retain_result {
 	VIDEO_INFO_RETAIN_REMOVING,
 };
 
-extern void add_default_module_paths(void);
 extern char *find_libobs_data_file(const char *file);
 static void obs_free_graphics(void);
 static void obs_free_render_textures(struct obs_core_video_mix *video);
@@ -757,8 +756,10 @@ static bool restore_canvases(void)
 		obs_canvas_t *canvas = (obs_canvas_t *)ctx;
 		if (canvas->flags & MAIN)
 			continue;
+		if (!obs_canvas_has_valid_video_info(canvas))
+			continue;
 
-		if (!obs_canvas_reset_video_internal(canvas, NULL)) {
+		if (!obs_canvas_reset_video_internal(canvas, &canvas->ovi)) {
 			blog(LOG_ERROR, "Failed restoring video mix for canvas '%s'", canvas->context.name);
 			success = false;
 		}
@@ -1517,6 +1518,8 @@ static inline void obs_free_hotkeys(void)
 	bfree(hotkeys->push_to_talk);
 	bfree(hotkeys->sceneitem_show);
 	bfree(hotkeys->sceneitem_hide);
+	bfree(hotkeys->monitor_on);
+	bfree(hotkeys->monitor_off);
 
 	obs_hotkey_name_map_free();
 
@@ -1590,7 +1593,6 @@ static bool obs_init(const char *locale, const char *module_config_path, profile
 	obs_register_source(&scene_info);
 	obs_register_source(&group_info);
 	obs_register_source(&audio_line_info);
-	add_default_module_paths();
 	obs->multiple_rendering = false;
 	obs->replay_buffer_rendering_mode = OBS_RECORDING_REPLAY_BUFFER_RENDERING;
 	obs->video_rendering_mode = OBS_MAIN_VIDEO_RENDERING;
@@ -1605,6 +1607,7 @@ static bool obs_init(const char *locale, const char *module_config_path, profile
 	if (!audio_output_config_init(&obs->audio_config))
 		return false;
 
+	obs->core_modules_loaded = false;
 	return true;
 }
 
@@ -1811,11 +1814,6 @@ void obs_shutdown(void)
 		bfree(obs->disabled_modules.array[i]);
 	}
 	da_free(obs->disabled_modules);
-
-	for (size_t i = 0; i < obs->core_modules.num; i++) {
-		bfree(obs->core_modules.array[i]);
-	}
-	da_free(obs->core_modules);
 
 	if (obs->name_store_owned)
 		profiler_name_store_free(obs->name_store);
@@ -2483,33 +2481,19 @@ video_t *obs_get_video(void)
 	return obs->data.main_canvas->mix->video;
 }
 
-static bool handle_videos_callback(obs_scene_t *scene, obs_sceneitem_t *item, void *data)
+static bool restart_backstage_media(obs_scene_t *scene, obs_sceneitem_t *item, void *data)
 {
 	UNUSED_PARAMETER(scene);
-	bool backstage = (bool)data;
+	UNUSED_PARAMETER(data);
 
 	obs_source_t *source = obs_sceneitem_get_source(item);
-	if (!source) {
+	if (!source || strcmp(obs_source_get_id(source), "ffmpeg_source") != 0)
 		return true;
-	}
 
-	const char *source_id = obs_source_get_id(source);
-	if (strcmp(source_id, "ffmpeg_source") != 0) {
-		return true;
-	}
-
-	if (backstage) {
-		source->on_backstage = true;
-	} else {
-		source->on_backstage = false;
-
-		obs_data_t *settings = obs_source_get_settings(source);
-		const bool restart_on_activate = obs_data_get_bool(settings, "restart_on_activate");
-		if (restart_on_activate) {
-			obs_source_media_restart(source);
-		}
-		obs_data_release(settings);
-	}
+	obs_data_t *settings = obs_source_get_settings(source);
+	if (obs_data_get_bool(settings, "restart_on_activate"))
+		obs_source_media_restart(source);
+	obs_data_release(settings);
 
 	return true;
 }
@@ -2531,24 +2515,18 @@ void obs_activate_scene_on_backstage(obs_source_t *source)
 
 	source = obs_source_get_ref(source);
 	if (source) {
-		obs_source_activate(source, MAIN_VIEW);
+		obs_source_activate(source, BACKSTAGE_VIEW);
 	}
 }
 
-static void handle_transition_sources_callback(obs_source_t *parent, obs_source_t *child, void *data)
+static void release_promoted_scene(obs_source_t *parent, obs_source_t *child, void *data)
 {
 	UNUSED_PARAMETER(parent);
-	bool backstage = (bool)data;
-
-	if (obs_source_get_type(child) != OBS_SOURCE_TYPE_SCENE) {
-		return;
-	}
-
-	if (backstage) {
-		child->on_backstage = true;
-	} else {
-		child->on_backstage = false;
-	}
+	UNUSED_PARAMETER(data);
+	/* Desktop puts the preview scene on program before closing Studio Mode. */
+	if (child->info.type == OBS_SOURCE_TYPE_SCENE && os_atomic_load_long(&child->program_refs) &&
+	    !os_atomic_load_long(&child->studio_preview_refs))
+		obs_source_set_backstage_mute(child, false);
 }
 
 void obs_activate_videos_on_backstage(obs_source_t *source)
@@ -2557,13 +2535,9 @@ void obs_activate_videos_on_backstage(obs_source_t *source)
 	     obs_source_get_name(source));
 
 	if (obs_source_get_type(source) == OBS_SOURCE_TYPE_TRANSITION) {
-		obs_source_activate(source, MAIN_VIEW);
-
-		obs_source_enum_active_tree(source, handle_transition_sources_callback, (void *)1);
+		obs_source_activate(source, STUDIO_PREVIEW);
 	} else if (obs_source_get_type(source) == OBS_SOURCE_TYPE_SCENE) {
-		source->on_backstage = true;
-		obs_scene_t *scene = obs_scene_from_source(source);
-		obs_scene_enum_items(scene, handle_videos_callback, (void *)1);
+		obs_source_set_backstage_mute(source, true);
 	}
 }
 
@@ -2581,7 +2555,7 @@ void obs_deactivate_scene_on_backstage(obs_source_t *source)
 		return;
 	}
 
-	obs_source_deactivate(source, MAIN_VIEW);
+	obs_source_deactivate(source, BACKSTAGE_VIEW);
 	obs_source_release(source);
 }
 
@@ -2591,12 +2565,14 @@ void obs_deactivate_videos_on_backstage(obs_source_t *source)
 	     obs_source_get_name(source));
 
 	if (obs_source_get_type(source) == OBS_SOURCE_TYPE_TRANSITION) {
-		obs_source_deactivate(source, MAIN_VIEW);
-		obs_source_enum_active_tree(source, handle_transition_sources_callback, (void *)0);
-
+		if (!os_atomic_load_long(&source->studio_preview_refs))
+			return;
+		obs_source_deactivate(source, STUDIO_PREVIEW);
+		if (!os_atomic_load_long(&source->studio_preview_refs))
+			obs_source_enum_active_sources(source, release_promoted_scene, NULL);
 	} else if (obs_source_get_type(source) == OBS_SOURCE_TYPE_SCENE) {
-		obs_scene_t *scene = obs_scene_from_source(source);
-		obs_scene_enum_items(scene, handle_videos_callback, (void *)0);
+		obs_source_set_backstage_mute(source, false);
+		obs_scene_enum_items(obs_scene_from_source(source), restart_backstage_media, NULL);
 	}
 }
 
@@ -3344,7 +3320,19 @@ static obs_source_t *obs_load_source_type(obs_data_t *source_data, bool is_priva
 			obs_source_set_audio_mixers(source, 0x3F);
 		}
 	}
-	obs_source_set_monitoring_type(source, (enum obs_monitoring_type)monitoring_type);
+
+	if (obs_data_has_user_value(source_data, "monitoring_type") || prev_ver < MAKE_SEMANTIC_VERSION(33, 0, 0)) {
+		if (monitoring_type == OBS_MONITORING_TYPE_MONITOR_ONLY &&
+		    obs_data_has_user_value(source_data, "monitoring_enabled") &&
+		    !obs_data_get_bool(source_data, "monitoring_enabled"))
+			monitoring_type = OBS_MONITORING_TYPE_MONITOR_ONLY_DISABLED;
+		obs_source_set_monitoring_type(source, (enum obs_monitoring_type)monitoring_type);
+	} else {
+		bool enabled = obs_data_get_bool(source_data, "monitoring_enabled");
+		if (enabled != obs_source_get_monitoring_enabled(source))
+			obs_source_set_monitoring_type(source, enabled ? OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT
+								       : OBS_MONITORING_TYPE_NONE);
+	}
 
 	obs_data_release(source->private_settings);
 	source->private_settings = obs_data_get_obj(source_data, "private_settings");
@@ -3446,7 +3434,7 @@ obs_data_t *obs_save_source(obs_source_t *source)
 	uint64_t ptm_delay = obs_source_get_push_to_mute_delay(source);
 	bool push_to_talk = obs_source_push_to_talk_enabled(source);
 	uint64_t ptt_delay = obs_source_get_push_to_talk_delay(source);
-	int m_type = (int)obs_source_get_monitoring_type(source);
+	enum obs_monitoring_type monitoring_type = obs_source_get_monitoring_type(source);
 	int di_mode = (int)obs_source_get_deinterlace_mode(source);
 	int di_order = (int)obs_source_get_deinterlace_field_order(source);
 	obs_canvas_t *canvas = obs_source_get_canvas(source);
@@ -3482,7 +3470,12 @@ obs_data_t *obs_save_source(obs_source_t *source)
 	obs_data_set_obj(source_data, "hotkeys", hotkey_data);
 	obs_data_set_int(source_data, "deinterlace_mode", di_mode);
 	obs_data_set_int(source_data, "deinterlace_field_order", di_order);
-	obs_data_set_int(source_data, "monitoring_type", m_type);
+	/* Older readers understand Monitor Only and will still keep this source off program. */
+	enum obs_monitoring_type saved_type = monitoring_type == OBS_MONITORING_TYPE_MONITOR_ONLY_DISABLED
+						      ? OBS_MONITORING_TYPE_MONITOR_ONLY
+						      : monitoring_type;
+	obs_data_set_int(source_data, "monitoring_type", (int)saved_type);
+	obs_data_set_bool(source_data, "monitoring_enabled", monitoring_type_enabled(monitoring_type));
 
 	if (canvas) {
 		obs_data_set_string(source_data, "canvas_uuid", obs_canvas_get_uuid(canvas));

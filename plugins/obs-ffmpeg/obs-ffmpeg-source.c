@@ -22,7 +22,9 @@
 #include "obs-ffmpeg-compat.h"
 #include "obs-ffmpeg-formats.h"
 
+#include <libavutil/avstring.h>
 #include <media-playback/media-playback.h>
+#include <ctype.h>
 
 #define FF_LOG_S(source, level, format, ...) \
 	blog(level, "[Media Source '%s']: " format, obs_source_get_name(source), ##__VA_ARGS__)
@@ -329,7 +331,8 @@ static void ffmpeg_source_open(struct ffmpeg_source *s)
 			.is_linear_alpha = s->is_linear_alpha,
 			.hardware_decoding = s->is_hw_decoding,
 			.ffmpeg_options = s->ffmpeg_options,
-			.is_local_file = s->is_local_file || s->seekable,
+			.is_local_file = s->is_local_file,
+			.seekable = s->seekable,
 			.enable_caching = s->enable_caching,
 			.reconnecting = s->reconnecting,
 			.request_preload = s->is_stinger,
@@ -416,6 +419,16 @@ static void ffmpeg_source_tick(void *data, float seconds)
 
 static void ffmpeg_source_play_pause(void *data, bool pause);
 
+static const char *unwrap_legacy_hls_url(const char *input)
+{
+	const char *url;
+	if (!av_strstart(input, "hls+", &url) || !isalpha((unsigned char)*url))
+		return input;
+
+	size_t length = strspn(url, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-");
+	return url[length] == ':' ? url : input;
+}
+
 static void ffmpeg_source_update(void *data, obs_data_t *settings)
 {
 	struct ffmpeg_source *s = data;
@@ -449,7 +462,7 @@ static void ffmpeg_source_update(void *data, obs_data_t *settings)
 			should_restart_media |= strcmp(s->input, input) != 0;
 	} else {
 		should_restart_media = true;
-		input = obs_data_get_string(settings, "input");
+		input = unwrap_legacy_hls_url(obs_data_get_string(settings, "input"));
 		input_format = obs_data_get_string(settings, "input_format");
 		s->reconnect_delay_sec = (int)obs_data_get_int(settings, "reconnect_delay_sec");
 		s->reconnect_delay_sec = s->reconnect_delay_sec == 0 ? 10 : s->reconnect_delay_sec;

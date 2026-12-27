@@ -6,6 +6,9 @@ inputs:
     description: "Build target architecture."
     required: false
     default: x64
+  config:
+    description: "Build configuration used for the Windows binaries."
+    required: true
   packageName:
     description: "Base name of the published libobs archive."
     required: false
@@ -33,17 +36,31 @@ runs:
         $version = "${{ github.ref }}".Replace("refs/tags/", "")
         "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
+    - name: Install signed game capture helpers
+      if: inputs.target == 'x64'
+      shell: pwsh
+      run: ./.github/scripts/Install-SignedCaptureBinaries.ps1 -InstallPath "build_${{ inputs.target }}/install"
+
     - name: Package OBS lib 🗜️
       shell: pwsh
       run: |
         # obs-studio-node consumes this by name, with install/ as the archive root
         cd "build_${{ inputs.target }}"
+        if ('${{ inputs.target }}' -eq 'x64') {
+          foreach ($file in 'obs-browser-child.dll', 'obs-browser-child.pdb') {
+            if (-not (Test-Path -LiteralPath "install/core/obs-browser/$file" -PathType Leaf)) {
+              throw "Missing Windows browser subprocess file: $file"
+            }
+          }
+        }
         7z a -r "../${{ inputs.packageName }}-${{ inputs.osTag }}-${{ inputs.releaseName }}-${{ steps.version.outputs.version }}.7z" install
         if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
         cd ..
 
     - name: Collect debug symbols 🪲
       shell: pwsh
+      env:
+        BUILD_CONFIG: ${{ inputs.config }}
       run: |
         # Qt's host tools and examples never ship, vc140-vc143.pdb are per-object compiler pdb's
         # that no binary's debug directory points at, and foo/boo come from CMake's LTO probe in
@@ -62,6 +79,7 @@ runs:
 
         $kept = 0
         $skipped = 0
+        $wrapperPdb = $null
 
         if ('${{ inputs.target }}' -eq 'x64') {
           $presets = Get-Content -LiteralPath 'CMakePresets.json' -Raw | ConvertFrom-Json
@@ -90,14 +108,15 @@ runs:
           }
 
           $expectedCefPdbs = @(
+            'Release/bootstrap.exe.pdb',
+            'Release/bootstrapc.exe.pdb',
             'Release/chrome_elf.dll.pdb',
             'Release/dxcompiler.dll.pdb',
             'Release/libcef.dll.pdb',
             'Release/libEGL.dll.pdb',
             'Release/libGLESv2.dll.pdb',
             'Release/vk_swiftshader.dll.pdb',
-            'Release/vulkan-1.dll.pdb',
-            'build/libcef_dll_wrapper/Release/libcef_dll_wrapper.pdb'
+            'Release/vulkan-1.dll.pdb'
           )
           foreach ($relativePath in $expectedCefPdbs) {
             $pdbPath = Join-Path $cefRoot.FullName $relativePath
@@ -106,6 +125,8 @@ runs:
             }
           }
           Write-Host "Validated all $($expectedCefPdbs.Count) embedded CEF PDBs in $($cefRoot.Name)"
+
+          $wrapperPdb = Get-Item -LiteralPath "build_x64/libcef_dll_wrapper/$env:BUILD_CONFIG/libcef_dll_wrapper.pdb" -ErrorAction Stop
         }
 
         # The relative layout is preserved so the symbol server job can still report which pdb's
@@ -115,6 +136,10 @@ runs:
           $root = (Resolve-Path -LiteralPath $searchPath).Path
 
           foreach ($pdb in (Get-ChildItem -LiteralPath $searchPath -Filter *.pdb -Recurse -File -ErrorAction SilentlyContinue)) {
+            if ($wrapperPdb -and $pdb.Name -eq $wrapperPdb.Name -and $pdb.FullName -ne $wrapperPdb.FullName) {
+              $skipped++
+              continue
+            }
             $drop = $false
             foreach ($pattern in $exclude) {
               if ($pdb.Name -like $pattern) { $drop = $true; break }

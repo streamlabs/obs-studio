@@ -73,6 +73,7 @@ struct mp_media {
 	struct mp_decode a;
 	bool request_preload;
 	bool is_local_file;
+	bool seekable;
 	bool reconnecting;
 	bool has_video;
 	bool has_audio;
