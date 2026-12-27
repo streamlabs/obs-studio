@@ -19,7 +19,6 @@
 #include "../util/base.h"
 #include "../util/platform.h"
 #include "../util/dstr.h"
-#include "vec4.h"
 #include "libnsgif/nsgif.h"
 
 #include <limits.h>
@@ -30,14 +29,11 @@
 struct gs_image_file_internal {
 	nsgif_t *gif;
 	const nsgif_info_t *gif_info;
-	const uint8_t *gif_frame_image;
 	nsgif_bitmap_cb_vt bitmap_callbacks;
 
 	uint8_t *gif_data;
-	uint8_t **animation_frame_cache;
+	const uint8_t **animation_frame_cache;
 	uint8_t *animation_frame_data;
-
-	int last_decoded_frame;
 };
 
 static void *bi_def_bitmap_create(int width, int height)
@@ -76,19 +72,37 @@ static void bi_def_bitmap_modified(void *bitmap)
 	UNUSED_PARAMETER(bitmap);
 }
 
-static inline void *alloc_mem(gs_image_file_ex_t *image, uint64_t *mem_usage, size_t size)
+static bool cache_gif_frames(struct gs_image_file_internal *internal, const char *path)
 {
-	UNUSED_PARAMETER(image);
+	const size_t frame_size = (size_t)internal->gif_info->width * internal->gif_info->height * 4;
+	nsgif_bitmap_t *canvas = NULL;
 
-	if (mem_usage) {
-		*mem_usage += size;
+	for (uint32_t i = 0; i < internal->gif_info->frame_count; i++) {
+		nsgif_bitmap_t *bitmap = NULL;
+		const nsgif_error result = nsgif_frame_decode(internal->gif, i, &bitmap);
+		if (result != NSGIF_OK || !bitmap) {
+			blog(LOG_WARNING, "Couldn't decode frame %u of '%s'", i, path);
+			if (i == 0 || (result != NSGIF_ERR_DATA_FRAME && result != NSGIF_ERR_END_OF_DATA)) {
+				return false;
+			}
+
+			// libnsgif can partially overwrite its shared canvas before reporting a bad frame.
+			// Restore it for subsequent delta frames and hold the last good image for this delay.
+			internal->animation_frame_cache[i] = internal->animation_frame_cache[i - 1];
+			memcpy(canvas, internal->animation_frame_cache[i], frame_size);
+			continue;
+		}
+
+		// libnsgif emits only opaque colors or transparent black, so premultiplication is a no-op.
+		canvas = bitmap;
+		uint8_t *frame = internal->animation_frame_data + i * frame_size;
+		memcpy(frame, bitmap, frame_size);
+		internal->animation_frame_cache[i] = frame;
 	}
-
-	return bzalloc(size);
+	return true;
 }
 
-static bool init_animated_gif(gs_image_file_ex_t *image, const char *path, uint64_t *mem_usage,
-			      enum gs_image_alpha_mode alpha_mode)
+static bool init_animated_gif(gs_image_file_ex_t *image, const char *path)
 {
 	bool is_animated_gif = true;
 	nsgif_error result;
@@ -96,7 +110,6 @@ static bool init_animated_gif(gs_image_file_ex_t *image, const char *path, uint6
 	int64_t file_size;
 	size_t size, size_read;
 	FILE *file = NULL;
-	nsgif_bitmap_t *bitmap;
 
 	image->internal->bitmap_callbacks.create = bi_def_bitmap_create;
 	image->internal->bitmap_callbacks.destroy = bi_def_bitmap_destroy;
@@ -160,37 +173,18 @@ static bool init_animated_gif(gs_image_file_ex_t *image, const char *path, uint6
 
 	image->is_animated_gif = image->internal->gif_info->frame_count > 1;
 	if (image->is_animated_gif) {
-		image->internal->animation_frame_cache =
-			alloc_mem(image, mem_usage, image->internal->gif_info->frame_count * sizeof(uint8_t *));
-		image->internal->animation_frame_data = alloc_mem(image, mem_usage, (size_t)max_size);
-
-		for (unsigned int i = 0; i < image->internal->gif_info->frame_count; i++) {
-			if (nsgif_frame_decode(image->internal->gif, i, &bitmap) != NSGIF_OK) {
-				blog(LOG_WARNING, "Couldn't decode frame %u of '%s'", i, path);
-				goto fail;
-			}
-		}
-
-		if (nsgif_frame_decode(image->internal->gif, 0, &bitmap) != NSGIF_OK) {
+		const size_t cache_size =
+			image->internal->gif_info->frame_count * sizeof(*image->internal->animation_frame_cache);
+		image->internal->animation_frame_cache = bmalloc(cache_size);
+		image->internal->animation_frame_data = bmalloc((size_t)max_size);
+		if (!cache_gif_frames(image->internal, path)) {
 			goto fail;
 		}
-
-		image->internal->gif_frame_image = (const uint8_t *)bitmap;
 
 		image->cx = (uint32_t)image->internal->gif_info->width;
 		image->cy = (uint32_t)image->internal->gif_info->height;
 		image->format = GS_RGBA;
-
-		if (mem_usage) {
-			*mem_usage += (size_t)4 * image->cx * image->cy;
-			*mem_usage += size;
-		}
-
-		if (alpha_mode == GS_IMAGE_ALPHA_PREMULTIPLY_SRGB) {
-			gs_premultiply_xyza_srgb_loop((uint8_t *)bitmap, (size_t)image->cx * image->cy);
-		} else if (alpha_mode == GS_IMAGE_ALPHA_PREMULTIPLY) {
-			gs_premultiply_xyza_loop((uint8_t *)bitmap, (size_t)image->cx * image->cy);
-		}
+		image->mem_usage = max_size + cache_size + (size_t)4 * image->cx * image->cy + size;
 	} else {
 		nsgif_destroy(image->internal->gif);
 		image->internal->gif = NULL;
@@ -234,7 +228,7 @@ void gs_image_file_ex_init(gs_image_file_ex_t *image, const char *file, enum gs_
 	len = strlen(file);
 
 	if (len > 4 && astrcmpi(file + len - 4, ".gif") == 0) {
-		if (init_animated_gif(image, file, &image->mem_usage, alpha_mode)) {
+		if (init_animated_gif(image, file)) {
 			return;
 		}
 	}
@@ -256,7 +250,7 @@ void gs_image_file_ex_free(gs_image_file_ex_t *image)
 		return;
 	}
 
-	if (image->loaded) {
+	if (image->texture) {
 		gs_texture_destroy(image->texture);
 	}
 
@@ -285,7 +279,7 @@ void gs_image_file_ex_init_texture(gs_image_file_ex_t *image)
 
 	if (image->is_animated_gif) {
 		image->texture = gs_texture_create(image->cx, image->cy, image->format, 1,
-						   (const uint8_t **)&image->internal->gif_frame_image, GS_DYNAMIC);
+						   image->internal->animation_frame_cache, GS_DYNAMIC);
 
 	} else {
 		image->texture = gs_texture_create(image->cx, image->cy, image->format, 1,
@@ -331,49 +325,7 @@ static inline int calculate_new_frame(gs_image_file_ex_t *image, uint64_t elapse
 	return new_frame;
 }
 
-static void decode_new_frame(gs_image_file_ex_t *image, int new_frame, enum gs_image_alpha_mode alpha_mode)
-{
-	if (!image->internal->animation_frame_cache[new_frame]) {
-		int last_frame;
-		nsgif_bitmap_t *bitmap;
-
-		/* if looped, decode frame 0 */
-		last_frame =
-			(new_frame < image->internal->last_decoded_frame) ? 0 : image->internal->last_decoded_frame + 1;
-
-		/* decode missed frames */
-		for (int i = last_frame; i < new_frame; i++) {
-			if (nsgif_frame_decode(image->internal->gif, i, &bitmap) != NSGIF_OK) {
-				return;
-			}
-		}
-
-		/* decode actual desired frame */
-		if (nsgif_frame_decode(image->internal->gif, new_frame, &bitmap) == NSGIF_OK) {
-			const size_t area =
-				(size_t)image->internal->gif_info->width * image->internal->gif_info->height;
-			size_t pos = new_frame * area * 4;
-			image->internal->animation_frame_cache[new_frame] = image->internal->animation_frame_data + pos;
-
-			if (alpha_mode == GS_IMAGE_ALPHA_PREMULTIPLY_SRGB) {
-				gs_premultiply_xyza_srgb_loop((uint8_t *)bitmap, area);
-			} else if (alpha_mode == GS_IMAGE_ALPHA_PREMULTIPLY) {
-				gs_premultiply_xyza_loop((uint8_t *)bitmap, area);
-			}
-
-			image->internal->gif_frame_image = (const uint8_t *)bitmap;
-
-			memcpy(image->internal->animation_frame_cache[new_frame], (const uint8_t *)bitmap, area * 4);
-
-			image->internal->last_decoded_frame = new_frame;
-		}
-	}
-
-	image->cur_frame = new_frame;
-}
-
-static bool gs_image_file_ex_tick_internal(gs_image_file_ex_t *image, uint64_t elapsed_time_ns,
-					   enum gs_image_alpha_mode alpha_mode)
+bool gs_image_file_ex_tick(gs_image_file_ex_t *image, uint64_t elapsed_time_ns)
 {
 	int loops;
 
@@ -387,37 +339,20 @@ static bool gs_image_file_ex_tick_internal(gs_image_file_ex_t *image, uint64_t e
 	}
 
 	if (!loops || image->cur_loop < loops) {
-		int new_frame = calculate_new_frame(image, elapsed_time_ns, loops);
-
-		if (new_frame != image->cur_frame) {
-			decode_new_frame(image, new_frame, alpha_mode);
-			return true;
-		}
+		const uint8_t *previous = image->internal->animation_frame_cache[image->cur_frame];
+		image->cur_frame = calculate_new_frame(image, elapsed_time_ns, loops);
+		return image->internal->animation_frame_cache[image->cur_frame] != previous;
 	}
 
 	return false;
 }
 
-bool gs_image_file_ex_tick(gs_image_file_ex_t *image, uint64_t elapsed_time_ns)
-{
-	return gs_image_file_ex_tick_internal(image, elapsed_time_ns, false);
-}
-
-static void gs_image_file_ex_update_texture_internal(gs_image_file_ex_t *image, enum gs_image_alpha_mode alpha_mode)
+void gs_image_file_ex_update_texture(gs_image_file_ex_t *image)
 {
 	if (!image->is_animated_gif || !image->loaded || !image->internal) {
 		return;
 	}
 
-	if (!image->internal->animation_frame_cache[image->cur_frame]) {
-		decode_new_frame(image, image->cur_frame, alpha_mode);
-	}
-
 	gs_texture_set_image(image->texture, image->internal->animation_frame_cache[image->cur_frame],
 			     image->internal->gif_info->width * 4, false);
-}
-
-void gs_image_file_ex_update_texture(gs_image_file_ex_t *image)
-{
-	gs_image_file_ex_update_texture_internal(image, false);
 }

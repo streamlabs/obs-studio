@@ -3,9 +3,13 @@
 #include <graphics/image-file.h>
 #include <util/bmem.h>
 
+#include <array>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -40,6 +44,47 @@ public:
 		std::error_code error;
 		std::filesystem::remove(path, error);
 	}
+};
+
+using namespace std::string_view_literals;
+struct GifFrame {
+	std::string_view data;
+	bool transparent = false;
+};
+
+constexpr GifFrame blackFrame{"\x02\x02\x04\x0a\x00"sv};
+constexpr GifFrame whiteFrame{"\x02\x02\x4c\x0a\x00"sv};
+constexpr GifFrame emptyFrame{"\x02\x02\x2c\x01\x00"sv};
+// The first pixel becomes white before the invalid LZW code. The overlay leaves that pixel transparent.
+constexpr GifFrame partialFrame{"\x02\x02\xcc\x0b\x00"sv};
+constexpr GifFrame overlayFrame{"\x02\x02\x44\x0a\x00"sv, true};
+
+struct GifImage {
+	gs_image_file_ex_t image{};
+
+	explicit GifImage(std::initializer_list<GifFrame> frames, bool loop = false)
+	{
+		std::string contents{"GIF89a\x02\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff"sv};
+		if (loop) {
+			contents += "\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"sv;
+		}
+		for (const auto &frame : frames) {
+			if (frame.transparent) {
+				contents += "\x21\xf9\x04\x01\x0a\x00\x00\x00"sv;
+			}
+			contents += "\x2c\x00\x00\x00\x00\x02\x00\x01\x00\x00"sv;
+			contents += frame.data;
+		}
+		contents += '\x3b';
+		TemporaryImage gif(".gif", contents);
+		REQUIRE(std::filesystem::file_size(gif.path) == contents.size());
+		const auto path = gif.path.u8string();
+		gs_image_file_ex_init(&image, reinterpret_cast<const char *>(path.c_str()), GS_IMAGE_ALPHA_PREMULTIPLY);
+	}
+
+	~GifImage() { gs_image_file_ex_free(&image); }
+	GifImage(const GifImage &) = delete;
+	GifImage &operator=(const GifImage &) = delete;
 };
 
 #ifdef _WIN32
@@ -102,23 +147,90 @@ TEST_CASE("GIF image loading rejects empty and truncated files without leaking",
 
 TEST_CASE("GIF image loading accepts a valid animated file", "[graphics][image]")
 {
-	constexpr char valid_gif[] = "GIF89a"
-				     "\x01\x00\x01\x00\x80\x00\x00"
-				     "\x00\x00\x00\xff\xff\xff"
-				     "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00"
-				     "\x02\x02\x44\x01\x00"
-				     "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00"
-				     "\x02\x02\x44\x01\x00\x3b";
-	TemporaryImage gif(".gif", std::string_view(valid_gif, sizeof(valid_gif) - 1));
-	REQUIRE(std::filesystem::file_size(gif.path) == sizeof(valid_gif) - 1);
+	GifImage gif({blackFrame, whiteFrame});
+	CHECK(gif.image.loaded);
+	CHECK(gif.image.is_animated_gif);
+	CHECK(gif.image.space == GS_CS_SRGB);
+}
 
-	gs_image_file_ex_t image{};
-	const auto utf8_path = gif.path.u8string();
-	gs_image_file_ex_init(&image, reinterpret_cast<const char *>(utf8_path.c_str()), GS_IMAGE_ALPHA_STRAIGHT);
-	CHECK(image.loaded);
-	CHECK(image.is_animated_gif);
-	CHECK(image.space == GS_CS_SRGB);
-	gs_image_file_ex_free(&image);
+TEST_CASE("GIF image loading rejects an undecodable first frame without leaking", "[graphics][image]")
+{
+	const long allocations = bnum_allocs();
+	{
+		GifImage gif({emptyFrame, whiteFrame});
+		CHECK_FALSE(gif.image.loaded);
+		CHECK_FALSE(gs_image_file_ex_tick(&gif.image, 150'000'000));
+	}
+	CHECK(bnum_allocs() == allocations);
+}
+
+TEST_CASE("GIF image playback holds the first frame when the remaining frames fail", "[graphics][image]")
+{
+	const long allocations = bnum_allocs();
+	{
+		GifImage gif({blackFrame, emptyFrame, emptyFrame});
+		REQUIRE(gif.image.loaded);
+		REQUIRE(gif.image.is_animated_gif);
+		CHECK_FALSE(gs_image_file_ex_tick(&gif.image, 350'000'000));
+		CHECK(gif.image.cur_loop == 1);
+		CHECK_FALSE(gs_image_file_ex_tick(&gif.image, 100'000'000));
+	}
+	CHECK(bnum_allocs() == allocations);
+}
+
+TEST_CASE("GIF image playback holds the last good frame and resumes after damage", "[graphics][image]")
+{
+	graphics_t *graphics = nullptr;
+	REQUIRE(gs_create(&graphics, OBS_TEST_AUDIO_GRAPHICS_MODULE, 0) == GS_SUCCESS);
+	std::unique_ptr<graphics_t, decltype(&gs_destroy)> device(graphics, gs_destroy);
+	gs_enter_context(graphics);
+	struct LeaveContext {
+		~LeaveContext() { gs_leave_context(); }
+	} context;
+
+	GifImage gif({blackFrame, partialFrame, overlayFrame, emptyFrame}, true);
+	auto &image = gif.image;
+	REQUIRE(image.loaded);
+	REQUIRE(image.is_animated_gif);
+	gs_image_file_ex_init_texture(&image);
+	REQUIRE(image.texture);
+
+	std::unique_ptr<gs_stagesurf_t, decltype(&gs_stagesurface_destroy)> surface(
+		gs_stagesurface_create(2, 1, GS_RGBA), gs_stagesurface_destroy);
+	REQUIRE(surface);
+	using Pixels = std::array<uint8_t, 8>;
+	const Pixels black{0, 0, 0, 255, 0, 0, 0, 255};
+	const Pixels blackWhite{0, 0, 0, 255, 255, 255, 255, 255};
+	auto checkTexture = [&](const Pixels &expected) {
+		gs_stage_texture(surface.get(), image.texture);
+		uint8_t *data = nullptr;
+		uint32_t stride = 0;
+		REQUIRE(gs_stagesurface_map(surface.get(), &data, &stride));
+		Pixels result;
+		std::memcpy(result.data(), data, result.size());
+		gs_stagesurface_unmap(surface.get());
+		CHECK(result == expected);
+	};
+	auto advance = [&](uint64_t elapsed, bool changed, const Pixels &expected) {
+		CAPTURE(elapsed, image.cur_frame);
+		CHECK(gs_image_file_ex_tick(&image, elapsed) == changed);
+		gs_image_file_ex_update_texture(&image);
+		checkTexture(expected);
+	};
+
+	checkTexture(black);
+	advance(150'000'000, false, black);
+	advance(100'000'000, true, blackWhite);
+	advance(100'000'000, false, blackWhite);
+	advance(100'000'000, true, black);
+
+	// A slow tick can land on a damaged frame without ever displaying the good frame before it.
+	advance(300'000'000, true, blackWhite);
+	image.cur_frame = 0;
+	image.cur_time = 0;
+	image.cur_loop = 0;
+	gs_image_file_ex_update_texture(&image);
+	checkTexture(black);
 }
 
 #ifdef _WIN32
