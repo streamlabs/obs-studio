@@ -72,6 +72,9 @@ runs:
             $cefVersion = [string]$cefDependency.versions.'windows-x64'
           }
           $cefHash = [string]$cefDependency.hashes.'windows-x64'
+          if ($cefDependency.signedHashes.'windows-x64') {
+            $cefHash = [string]$cefDependency.signedHashes.'windows-x64'
+          }
           $cefRootPath = Join-Path '.deps' "cef_binary_${cefVersion}_windows_x64"
           if (-Not (Test-Path -LiteralPath $cefRootPath -PathType Container)) {
             throw "The configured Windows x64 CEF dependency directory is missing: $cefRootPath"
