@@ -34,9 +34,13 @@ jobs:
         shell: pwsh
         env:
           RELEASE_REF_PROTECTED: ${{ github.ref_protected }}
+          SIGNING_RUNNER_GROUP: ${{ vars.WINDOWS_SIGNING_RUNNER_GROUP }}
         run: |
           if ($env:RELEASE_REF_PROTECTED -ne 'true') {
             throw 'Windows release signing requires a protected release tag'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_RUNNER_GROUP)) {
+            throw 'Configure the restricted WINDOWS_SIGNING_RUNNER_GROUP before enabling release signing'
           }
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
@@ -66,7 +70,9 @@ jobs:
   sign-windows-release:
     needs: windows-prepare-signing
     if: needs.windows-prepare-signing.result == 'success'
-    runs-on: signing
+    runs-on:
+      group: ${{ vars.WINDOWS_SIGNING_RUNNER_GROUP }}
+      labels: signing
     outputs:
       signed_binaries_id: ${{ steps.upload_signed_binaries.outputs.artifact-id }}
     environment: windows-release-signing
@@ -177,7 +183,7 @@ jobs:
           "SIGNED_ARCHIVE=$archive" >> $env:GITHUB_ENV
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           aws-access-key-id: ${{ secrets.AWS_RELEASE_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_RELEASE_SECRET_ACCESS_KEY }}
