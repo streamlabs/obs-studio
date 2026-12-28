@@ -2,6 +2,10 @@ name: Streamlabs Windows Release
 on:
   workflow_call:
     inputs:
+      libobs_artifact_id:
+        description: "Artifact ID from the hosted Windows build."
+        required: true
+        type: string
       symsrvDebug:
         description: "Verbose symbol scripts and aws --debug."
         required: false
@@ -21,15 +25,27 @@ on:
 
 jobs:
   windows-prepare-signing:
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && vars.WINDOWS_RELEASE_SIGNING == 'true'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.WINDOWS_RELEASE_SIGNING == 'true'
     runs-on: windows-2022
+    outputs:
+      signing_inputs_id: ${{ steps.upload_signing_inputs.outputs.artifact-id }}
     steps:
+      - name: Require a protected release tag
+        shell: pwsh
+        env:
+          RELEASE_REF_PROTECTED: ${{ github.ref_protected }}
+        run: |
+          if ($env:RELEASE_REF_PROTECTED -ne 'true') {
+            throw 'Windows release signing requires a protected release tag'
+          }
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      # Empty artifact-ids downloads every artifact. Make a missing output fail instead.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: streamlabs-libobs-windows64
+          artifact-ids: ${{ inputs.libobs_artifact_id || 'missing' }}
+          merge-multiple: true
           path: libobs-build
       - name: Stage libobs binaries for signing
         shell: pwsh
@@ -39,7 +55,8 @@ jobs:
           7z x $archives[0].FullName '-olibobs-build/unpacked' -y
           if ($LASTEXITCODE -ne 0) { throw "7z extraction failed: $LASTEXITCODE" }
           & ./.github/scripts/Stage-LibobsSigning.ps1 -PackageDirectory libobs-build/unpacked/install -SigningDirectory unsigned-libobs-binaries -PresetsFile CMakePresets.json
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload_signing_inputs
         with:
           name: unsigned-libobs-binaries
           path: unsigned-libobs-binaries/
@@ -50,6 +67,8 @@ jobs:
     needs: windows-prepare-signing
     if: needs.windows-prepare-signing.result == 'success'
     runs-on: signing
+    outputs:
+      signed_binaries_id: ${{ steps.upload_signed_binaries.outputs.artifact-id }}
     environment: windows-release-signing
     permissions: {}
     timeout-minutes: 30
@@ -61,9 +80,10 @@ jobs:
           $directory = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
           New-Item -Path $directory -ItemType Directory -ErrorAction Stop | Out-Null
           "directory=$directory" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: unsigned-libobs-binaries
+          artifact-ids: ${{ needs.windows-prepare-signing.outputs.signing_inputs_id || 'missing' }}
+          merge-multiple: true
           path: ${{ steps.staging.outputs.directory }}/binaries
       - name: Sign release binaries
         shell: powershell
@@ -78,7 +98,8 @@ jobs:
           [IO.File]::WriteAllLines($fileList, [string[]]$files.FullName)
           logisign client --client logitech-cpg-sign-client --app streamlabs --filelist $fileList
           if ($LASTEXITCODE -ne 0) { throw "logisign failed with exit code $LASTEXITCODE" }
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload_signed_binaries
         with:
           name: signed-libobs-binaries
           path: ${{ steps.staging.outputs.directory }}/binaries/
@@ -113,15 +134,25 @@ jobs:
         with:
           persist-credentials: false
       - name: Download libobs archive 📥
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: streamlabs-libobs-windows64
+          artifact-ids: ${{ inputs.libobs_artifact_id || 'missing' }}
+          merge-multiple: true
           path: ${{ github.workspace }}
 
-      - uses: actions/download-artifact@v8
+      - name: Require one signed artifact
+        if: needs.sign-windows-release.result == 'success'
+        env:
+          SIGNED_ARTIFACT_ID: ${{ needs.sign-windows-release.outputs.signed_binaries_id }}
+        run: |
+          if ($env:SIGNED_ARTIFACT_ID -cnotmatch '\A[1-9][0-9]*\z') {
+            throw 'Expected a single signed artifact ID'
+          }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: needs.sign-windows-release.result == 'success'
         with:
-          name: signed-libobs-binaries
+          artifact-ids: ${{ needs.sign-windows-release.outputs.signed_binaries_id }}
+          merge-multiple: true
           path: signed-libobs-binaries
 
       - name: Verify signed binaries and package libobs

@@ -40,6 +40,7 @@ function Assert-WindowsBinary([string]$Path) {
 function Test-EmbeddedSignature([string]$Path, [string]$Publisher = 'Logitech Inc') {
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
     return ($signature.Status -eq 'Valid' -and $signature.SignatureType -eq 'Authenticode' -and
+        ($Publisher -cne 'Logitech Inc' -or $null -ne $signature.TimeStamperCertificate) -and
         $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ceq $Publisher)
 }
 
@@ -65,6 +66,19 @@ $presets = if ($PresetsFile) { Get-Content -LiteralPath $PresetsFile -Raw | Conv
 $dependencies = $presets.configurePresets | Where-Object name -eq 'dependencies'
 $cef = $dependencies.vendor.'obsproject.com/obs-studio'.dependencies.cef
 $signedCefHash = $cef.signedHashes.'windows-x64'
+# Even a legacy CEF archive may carry these two Microsoft-signed redistributables.
+# A pinned CEF archive must contain both with their original vendor signatures.
+$vendorPaths = foreach ($name in 'd3dcompiler_47.dll', 'dxil.dll') {
+    $relative = "obs-plugins/64bit/$name"
+    if ($relative -cin $relativePaths -and
+        (Test-EmbeddedSignature (Join-Path $package $relative) 'Microsoft Corporation')) {
+        $relative
+    } elseif ($signedCefHash) {
+        throw "Expected a valid embedded Microsoft Corporation signature on pinned CEF file $relative"
+    }
+}
+$relativePaths = @($relativePaths | Where-Object { $_ -cnotin $vendorPaths })
+
 if ($signedCefHash) {
     $cefPublishers = [ordered]@{
         'chrome_elf.dll'     = 'Logitech Inc'
@@ -74,8 +88,6 @@ if ($signedCefHash) {
         'libGLESv2.dll'      = 'Logitech Inc'
         'vk_swiftshader.dll' = 'Logitech Inc'
         'vulkan-1.dll'       = 'Logitech Inc'
-        'd3dcompiler_47.dll' = 'Microsoft Corporation'
-        'dxil.dll'           = 'Microsoft Corporation'
     }
     $cefPaths = foreach ($name in $cefPublishers.Keys) {
         $relative = "obs-plugins/64bit/$name"
@@ -119,7 +131,7 @@ if ($VerifyAndOverlay) {
             throw "Missing signed file: $relative"
         }
         if (-not (Test-EmbeddedSignature $file)) {
-            throw "Expected a valid embedded Logitech Inc signature on $relative"
+            throw "Expected a valid timestamped embedded Logitech Inc signature on $relative"
         }
         Assert-SignedPeMatchesSource -Source (Join-Path $package $relative) -Signed $file
     }

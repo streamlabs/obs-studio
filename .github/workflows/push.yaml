@@ -32,6 +32,8 @@ jobs:
     if: github.ref_type == 'tag'
     needs: build-project
     uses: ./.github/workflows/streamlabs-windows-release.yaml
+    with:
+      libobs_artifact_id: ${{ needs.build-project.outputs.libobs_artifact_id }}
     secrets: inherit
     permissions:
       contents: read

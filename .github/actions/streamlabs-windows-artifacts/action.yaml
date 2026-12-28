@@ -23,6 +23,11 @@ inputs:
     required: false
     default: "7"
 
+outputs:
+  libobs_artifact_id:
+    description: "Artifact ID of the original Windows libobs archive."
+    value: ${{ steps.upload_libobs.outputs.artifact-id }}
+
 runs:
   using: composite
   steps:
@@ -140,6 +145,7 @@ runs:
         if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
 
     - name: Upload libobs archive 📡
+      id: upload_libobs
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
         name: streamlabs-libobs-${{ inputs.osTag }}
