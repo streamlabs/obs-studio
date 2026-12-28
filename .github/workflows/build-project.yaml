@@ -1,6 +1,10 @@
 name: Build Project
 on:
   workflow_call:
+    outputs:
+      libobs_artifact_id:
+        description: "Artifact ID of the original Windows libobs archive."
+        value: ${{ jobs.windows-build.outputs.libobs_artifact_id }}
 jobs:
   check-event:
     name: Event Data 🔎
@@ -433,6 +437,8 @@ jobs:
 
   windows-build:
     name: Windows 🪟
+    outputs:
+      libobs_artifact_id: ${{ steps.streamlabs_artifacts.outputs.libobs_artifact_id }}
     strategy:
       matrix:
         architecture: [x64]
@@ -484,6 +490,7 @@ jobs:
       # Publishing and symbol upload happen in streamlabs-windows-release.yaml, off the artifacts
       # this produces, so either can be re-run without rebuilding
       - name: Package Streamlabs artifacts 📦
+        id: streamlabs_artifacts
         if: github.ref_type == 'tag'
         uses: ./.github/actions/streamlabs-windows-artifacts
         with:

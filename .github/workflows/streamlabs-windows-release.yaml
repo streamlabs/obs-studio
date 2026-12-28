@@ -2,6 +2,10 @@ name: Streamlabs Windows Release
 on:
   workflow_call:
     inputs:
+      libobs_artifact_id:
+        description: "Artifact ID from the hosted Windows build."
+        required: true
+        type: string
       symsrvDebug:
         description: "Verbose symbol scripts and aws --debug."
         required: false
@@ -19,11 +23,111 @@ on:
         # Pinned so a push to symsrv-scripts cannot change this build without a PR here
         default: "v1.3.0"
 
-# Both jobs run off the artifacts windows-build produced, so neither needs a rebuild and either
-# can be re-run on its own. They do not depend on each other.
 jobs:
+  windows-prepare-signing:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.WINDOWS_RELEASE_SIGNING == 'true'
+    runs-on: windows-2022
+    outputs:
+      signing_inputs_id: ${{ steps.upload_signing_inputs.outputs.artifact-id }}
+    steps:
+      - name: Require a protected release tag
+        shell: pwsh
+        env:
+          RELEASE_REF_PROTECTED: ${{ github.ref_protected }}
+          SIGNING_RUNNER_GROUP: ${{ vars.WINDOWS_SIGNING_RUNNER_GROUP }}
+        run: |
+          if ($env:RELEASE_REF_PROTECTED -ne 'true') {
+            throw 'Windows release signing requires a protected release tag'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_RUNNER_GROUP)) {
+            throw 'Configure the restricted WINDOWS_SIGNING_RUNNER_GROUP before enabling release signing'
+          }
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      # Empty artifact-ids downloads every artifact. Make a missing output fail instead.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ inputs.libobs_artifact_id || 'missing' }}
+          merge-multiple: true
+          path: libobs-build
+      - name: Stage libobs binaries for signing
+        shell: pwsh
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath libobs-build -Filter 'libobs-windows64-release-*.7z' -File)
+          if ($archives.Count -ne 1) { throw 'Expected one libobs release archive' }
+          7z x $archives[0].FullName '-olibobs-build/unpacked' -y
+          if ($LASTEXITCODE -ne 0) { throw "7z extraction failed: $LASTEXITCODE" }
+          & ./.github/scripts/Stage-LibobsSigning.ps1 -PackageDirectory libobs-build/unpacked/install -SigningDirectory unsigned-libobs-binaries -PresetsFile CMakePresets.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload_signing_inputs
+        with:
+          name: unsigned-libobs-binaries
+          path: unsigned-libobs-binaries/
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-windows-release:
+    needs: windows-prepare-signing
+    if: needs.windows-prepare-signing.result == 'success'
+    runs-on:
+      group: ${{ vars.WINDOWS_SIGNING_RUNNER_GROUP }}
+      labels: signing
+    outputs:
+      signed_binaries_id: ${{ steps.upload_signed_binaries.outputs.artifact-id }}
+    environment: windows-release-signing
+    permissions: {}
+    timeout-minutes: 30
+    steps:
+      - name: Create signing directory
+        id: staging
+        shell: powershell
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          New-Item -Path $directory -ItemType Directory -ErrorAction Stop | Out-Null
+          "directory=$directory" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.windows-prepare-signing.outputs.signing_inputs_id || 'missing' }}
+          merge-multiple: true
+          path: ${{ steps.staging.outputs.directory }}/binaries
+      - name: Sign release binaries
+        shell: powershell
+        working-directory: ${{ steps.staging.outputs.directory }}
+        run: |
+          $files = @(Get-ChildItem -LiteralPath binaries -File -Recurse | Sort-Object FullName)
+          if ($files.Count -eq 0) { throw 'No Windows release binaries to sign' }
+          if (@($files | Where-Object Extension -NotIn '.dll', '.exe', '.node').Count) {
+            throw 'Unexpected file in signing payload'
+          }
+          $fileList = Join-Path $PWD 'signing-files.txt'
+          [IO.File]::WriteAllLines($fileList, [string[]]$files.FullName)
+          logisign client --client logitech-cpg-sign-client --app streamlabs --filelist $fileList
+          if ($LASTEXITCODE -ne 0) { throw "logisign failed with exit code $LASTEXITCODE" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload_signed_binaries
+        with:
+          name: signed-libobs-binaries
+          path: ${{ steps.staging.outputs.directory }}/binaries/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove signing files
+        if: always() && steps.staging.outputs.directory != ''
+        env:
+          SIGNING_DIRECTORY: ${{ steps.staging.outputs.directory }}
+        shell: powershell
+        run: |
+          $directory = (Resolve-Path -LiteralPath $env:SIGNING_DIRECTORY).ProviderPath
+          $temp = (Resolve-Path -LiteralPath $env:RUNNER_TEMP).ProviderPath
+          if ((Split-Path -Parent $directory) -ne $temp) { throw 'Unexpected signing directory' }
+          Remove-Item -LiteralPath $directory -Recurse -Force
+
   windows-publish:
     name: Publish libobs 📦
+    needs: [windows-prepare-signing, sign-windows-release]
+    if: >-
+      !cancelled() &&
+      (needs.sign-windows-release.result == 'success' || needs.windows-prepare-signing.result == 'skipped')
     runs-on: windows-2022
     env:
       RELEASE_BUCKET: obsstudios3.streamlabs.com
@@ -31,20 +135,62 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: Download libobs archive 📥
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        if: needs.sign-windows-release.result == 'success'
         with:
-          name: streamlabs-libobs-windows64
+          persist-credentials: false
+      - name: Download libobs archive 📥
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ inputs.libobs_artifact_id || 'missing' }}
+          merge-multiple: true
           path: ${{ github.workspace }}
 
+      - name: Require one signed artifact
+        if: needs.sign-windows-release.result == 'success'
+        env:
+          SIGNED_ARTIFACT_ID: ${{ needs.sign-windows-release.outputs.signed_binaries_id }}
+        run: |
+          if ($env:SIGNED_ARTIFACT_ID -cnotmatch '\A[1-9][0-9]*\z') {
+            throw 'Expected a single signed artifact ID'
+          }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.sign-windows-release.result == 'success'
+        with:
+          artifact-ids: ${{ needs.sign-windows-release.outputs.signed_binaries_id }}
+          merge-multiple: true
+          path: signed-libobs-binaries
+
+      - name: Verify signed binaries and package libobs
+        if: needs.sign-windows-release.result == 'success'
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -Filter 'libobs-windows64-release-*.7z' -File)
+          if ($archives.Count -ne 1) { throw 'Expected one libobs release archive' }
+          $directory = Join-Path $env:RUNNER_TEMP 'libobs-signed-package'
+          7z x $archives[0].FullName "-o$directory" -y
+          if ($LASTEXITCODE -ne 0) { throw "7z extraction failed: $LASTEXITCODE" }
+          $install = "$directory/install"
+          & ./.github/scripts/Stage-LibobsSigning.ps1 -PackageDirectory $install -SigningDirectory signed-libobs-binaries -PresetsFile CMakePresets.json -VerifyAndOverlay
+
+          $archive = Join-Path $env:RUNNER_TEMP ($archives[0].BaseName + '-signed.7z')
+          Push-Location -LiteralPath $directory
+          try {
+            7z a -r $archive install
+            if ($LASTEXITCODE -ne 0) { throw "7z archive creation failed: $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+          "SIGNED_ARCHIVE=$archive" >> $env:GITHUB_ENV
+
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           aws-access-key-id: ${{ secrets.AWS_RELEASE_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_RELEASE_SECRET_ACCESS_KEY }}
           aws-region: us-west-2
 
-      - name: Deploy
+      - name: Deploy legacy archive
+        if: needs.windows-prepare-signing.result == 'skipped'
         run: |
           $archive = Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -Filter 'libobs-windows64-release-*.7z' | Select-Object -First 1
           if (-Not $archive) { throw "No libobs archive in the downloaded artifact" }
@@ -52,6 +198,14 @@ jobs:
           Write-Host "Publishing $($archive.Name) ($([math]::Round($archive.Length / 1MB)) MB)"
           aws s3 cp $archive.FullName "s3://${{ env.RELEASE_BUCKET }}" --acl public-read
           if ($LASTEXITCODE -ne 0) { throw "aws s3 cp failed with exit code $LASTEXITCODE" }
+
+      - name: Publish immutable signed libobs
+        if: needs.sign-windows-release.result == 'success'
+        run: |
+          $archive = Get-Item -LiteralPath $env:SIGNED_ARCHIVE
+          Write-Host "Archive SHA-256: $((Get-FileHash -LiteralPath $archive.FullName).Hash)"
+          aws s3api put-object --bucket $env:RELEASE_BUCKET --key $archive.Name --body $archive.FullName --acl public-read --if-none-match '*'
+          if ($LASTEXITCODE -ne 0) { throw "Signed archive upload failed with exit code $LASTEXITCODE" }
 
   windows-symbols:
     name: Upload debug symbols 🪲
